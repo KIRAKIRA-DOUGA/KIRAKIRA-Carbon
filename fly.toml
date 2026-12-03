@@ -1,0 +1,17 @@
+app = "kirakira-carbon"
+primary_region = "sin"
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[[vm]]
+  size = "shared-cpu-4x"
+  cpu_kind = "shared"
+  cpus = 4
+  memory = "4gb"
+  persist_rootfs = "never"
+
+[[restart]]
+  policy = "never"

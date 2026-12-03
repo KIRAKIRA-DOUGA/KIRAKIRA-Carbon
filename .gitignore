@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.venv/
+.carbon-dev-deps/
+.carbon-*/
+__pycache__/
+*.py[cod]
+
+.wrangler
+.fly
+.DS_Store
+
