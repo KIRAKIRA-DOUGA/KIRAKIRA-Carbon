@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from .media import NS, encode_tier, representation_segments
+from .media import BASE_TIER, NS, TIER_PROFILES, encode_tier, representation_segments
 
 
 def make_sample(path: Path, size: str, seconds: int, audio: bool) -> None:
@@ -33,23 +33,28 @@ def main() -> None:
         root = Path(directory)
         base = root / "base.mp4"
         hd = root / "hd.mp4"
-        make_sample(base, "640x480", 7, audio=True)
-        make_sample(hd, "1920x1080", 1, audio=False)
-        for tier, source in (("480p", base), ("720p", hd), ("1080p", hd)):
+        base_short = 480
+        high_short = TIER_PROFILES[0].short_edge
+        make_sample(base, f"640x{base_short}", 7, audio=True)
+        make_sample(hd, f"{high_short * 16 // 9}x{high_short}", 1, audio=False)
+        for profile in reversed(TIER_PROFILES):
+            tier = profile.name
+            source = base if tier == BASE_TIER else hd
             output = root / tier
             status, duration, objects = encode_tier(source, output, tier, timeout_seconds=180)
             manifest = output / f"manifest-{tier}.mpd"
             representations = list(representation_segments(ET.parse(manifest).getroot()))
             if status != "ready" or not duration or not objects:
                 raise RuntimeError(f"{tier} sample produced no DASH output")
-            if tier == "480p":
+            if tier == BASE_TIER:
                 if not any(item[1].get("codecs") == "opus" for item in representations):
-                    raise RuntimeError("480p sample lacks the encoded Opus track")
-                video = next(item for item in representations if item[1].get("id") == tier)
-                template = video[2]
+                    raise RuntimeError(f"{tier} sample lacks the encoded Opus track")
+                _, video, template, _, segments = next(item for item in representations if item[1].get("id") == tier)
+                if min(int(video.attrib["width"]), int(video.attrib["height"])) != base_short:
+                    raise RuntimeError(f"{tier} sample did not retain its short edge")
                 first_segment = template.find(f"{NS}SegmentTimeline/{NS}S")
                 if (
-                    len(video[-1]) != 2
+                    len(segments) != 2
                     or first_segment is None
                     or int(first_segment.attrib["d"]) != 6 * int(template.attrib["timescale"])
                 ):

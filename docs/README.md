@@ -4,7 +4,7 @@
 
 KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下文简称 “Rosales”）使用的按需视频转码 Worker，运行在 Fly.io 临时 Machine 上。
 
-* **Carbon 职责**：从私有 Cloudflare R2 原片桶下载并校验原片，依次压制 `480p` / `720p` / `1080p` 分档 DASH 产物，上传至 R2 DASH 桶并向 Rosales 回报结果。
+* **Carbon** 从私有 Cloudflare R2 原片桶下载并校验原片，按领取任务的档位压制 `540p` / `720p` / `1080p` DASH 产物，上传至 R2 DASH 桶并向 Rosales 回报结果。
 * **Rosales 职责**：负责素材上传、任务持久化、Fly 临时 Machine 调度、主 MPD 渐进合并、投稿审核与腾讯云 CDN 播放签名。
 * **图片与封面**：仍由腾讯云 COS 与 Cloudflare Images 负责，Carbon 不参与图片处理。
 
@@ -37,12 +37,34 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 
 ### 编码规则
 
-编码参数与验证规则同步自 [Rosales `scripts/video/dash.py`](https://github.com/KIRAKIRA-DOUGA/KIRAKIRA-Rosales/blob/develop/scripts/video/dash.py)：
-
-* 视频统一使用 `libsvtav1`（AV1，6 秒静态 DASH 分片）。
-* `480p` 作为基础档：源片包含音轨时编码 `libopus` 音频；源短边不足 480 时按偶数短边向下回退。
-* `720p`、`1080p`：仅编码视频轨；源短边不足目标分辨率时直接跳过并回报 `skipped`。
+* 视频统一使用 `libsvtav1`（AV1，6 秒静态 DASH 分片）。仅基础档 `540p` 在源片有音轨时编码 `libopus` 音频。
+* 以校正后的显示短边选档。有效的样本宽高比 `SAR=N:D` 必须满足 `N`、`D` 均大于 0，缺失或无效的 SAR 按 `1:1` 处理。显示宽度为编码宽度乘以 SAR，显示短边为显示宽度与高度的较小值，向下取整。
+* 源显示短边达到本档目标时，输出短边为本档目标，最高档限制为 1080 像素。基础档在源短边低于目标时保留源尺寸。其他档位在低于本档目标时，若源短边达到下一档目标的 1.15 倍，也保留源尺寸，否则回报 `skipped`。
+* 保留源尺寸时不放大，短边向下对齐至 8 的倍数。若对齐结果小于 8，则向下取偶数，最小为 2。横屏和竖屏均按短边缩放，长边按照源显示宽高比取偶数，输出统一使用 `1:1` SAR。MPD 中的 `width` 和 `height` 即实际显示尺寸。
+* 输出帧率大于 32 fps 时采用高帧率峰值码率，其余使用常规峰值码率。输出短边低于本档目标时，峰值码率乘以 `(输出短边 / 本档目标短边)²` 并取最接近的整数 kbps，下限为 300 kbps。
 * 产物输出为 `manifest-<tier>.mpd`、`init-<tier>-*.m4s` 与 `chunk-<tier>-*.m4s`，上传前校验所有引用的分片非空且路径合法。
+
+| 档位 | 目标短边 | CRF | 常规 / 高帧率峰值码率（kbps） | Preset | 最大帧率 | 最大 QP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1080p` | 1080 | 30 | 4000 / 6000 | 6 | 60 | 48 |
+| `720p` | 720 | 32 | 2000 / 3000 | 6 | 60 | 48 |
+| `540p` | 540 | 33 | 1200 / 1500 | 6 | 30 | 50 |
+
+| 源显示短边（像素） | `1080p` 输出短边 | `720p` 输出短边 | `540p` 输出短边 |
+| --- | ---: | ---: | ---: |
+| 2160、1440、1080 | 1080 | 720 | 540 |
+| 1079 | 1072 | 720 | 540 |
+| 960 | 960 | 720 | 540 |
+| 828 | 824 | 720 | 540 |
+| 827、800、720 | 跳过 | 720 | 540 |
+| 650 | 跳过 | 648 | 540 |
+| 621 | 跳过 | 616 | 540 |
+| 620、600、540 | 跳过 | 跳过 | 540 |
+| 400 | 跳过 | 跳过 | 400 |
+| 180 | 跳过 | 跳过 | 176 |
+| 6 | 跳过 | 跳过 | 6 |
+
+档位名用作内部标识。前端播放器应读取每个视频 `Representation` 的 `width` 和 `height`，用 `min(width, height) + "P"` 生成画质标签。例如，`1080p` 档保留 1280×960 时显示 `960P`。
 
 ### 单机缓存与运行配置
 
@@ -60,6 +82,8 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 | `CARBON_MIN_FREE_BYTES` | `2147483648`（2 GiB） | 磁盘保留最小可用空间 |
 | `CARBON_MAX_SOURCE_SECONDS` | `10800`（3 小时） | 原片时长上限 |
 | `CARBON_MAX_JOB_SECONDS` | `21600`（6 小时） | 单任务处理总时长上限 |
+| `CARBON_MAX_JOBS` | 空（不限） | 单进程成功领取的任务数上限。空或 `0` 表示不限，正整数表示上限 |
+| `CARBON_TIER` | 空（不限） | 限制 Worker 领取指定档位，由 Rosales 创建 Machine 时注入 |
 | `CARBON_RENEW_SECONDS` | `20` | 租约续租间隔（秒） |
 | `CARBON_HTTP_TIMEOUT_SECONDS` | `10` | Rosales 与 R2 单次请求超时（秒） |
 | `CARBON_ALLOW_LOCAL_HTTP` | `false` | 仅本地验收设为 `true`，允许访问 `127.0.0.1` / `::1` 的 HTTP |
@@ -79,17 +103,17 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 {
   "jobId": "job-01",
   "assetId": "0123456789abcdef0123456789abcdef",
-  "tier": "480p",
+  "tier": "540p",
   "sourceKey": "source/0123456789abcdef0123456789abcdef/upload-01/input",
   "sourceSize": 4839201,
   "sourceEtag": "\"e2fc714c4727ee9395f324cd2e7f331f\"",
   "leaseId": "lease-01",
   "leaseUntil": 1775000000000,
-  "outputPrefix": "dash/0123456789abcdef0123456789abcdef/upload-01/480p/lease-01/"
+  "outputPrefix": "dash/0123456789abcdef0123456789abcdef/upload-01/540p/lease-01/"
 }
 ```
 
-* `jobId`、`assetId`、`leaseId` 仅允许 1–128 位 `[A-Za-z0-9_-]`；`tier` 为 `480p` / `720p` / `1080p`。
+* `jobId`、`assetId`、`leaseId` 仅允许 1–128 位 `[A-Za-z0-9_-]`。`tier` 为 `540p` / `720p` / `1080p`。
 * `sourceKey` 必须以 `source/` 开头（最多 1024 UTF-8 字节），禁止 `..`、`.`、反斜杠及控制字符。
 * `outputPrefix` 必须以 `dash/` 开头、以 `<leaseId>/` 结尾（最多 900 字符），每次领取分配独立前缀。
 * `leaseUntil` 为 Unix 毫秒时间戳；建议生产租期不低于 90 秒，为续租和网络抖动留出余量。
@@ -114,16 +138,16 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
   "leaseId": "lease-01",
   "status": "ready",
   "durationMs": 3600,
-  "manifestKey": "dash/0123456789abcdef0123456789abcdef/upload-01/480p/lease-01/manifest-480p.mpd",
+  "manifestKey": "dash/0123456789abcdef0123456789abcdef/upload-01/540p/lease-01/manifest-540p.mpd",
   "objectKeys": [
-    "dash/0123456789abcdef0123456789abcdef/upload-01/480p/lease-01/init-480p-480p.m4s",
-    "dash/0123456789abcdef0123456789abcdef/upload-01/480p/lease-01/chunk-480p-480p-1.m4s",
-    "dash/0123456789abcdef0123456789abcdef/upload-01/480p/lease-01/manifest-480p.mpd"
+    "dash/0123456789abcdef0123456789abcdef/upload-01/540p/lease-01/init-540p-0.m4s",
+    "dash/0123456789abcdef0123456789abcdef/upload-01/540p/lease-01/chunk-540p-0-1.m4s",
+    "dash/0123456789abcdef0123456789abcdef/upload-01/540p/lease-01/manifest-540p.mpd"
   ]
 }
 ```
 
-* **跳过（`skipped`）**：仅 `720p` / `1080p` 在源短边不足时返回：
+* `720p` / `1080p` 的源显示短边低于下一档目标短边的 1.15 倍时，返回 `skipped`。
 
 ```json
 {
@@ -167,7 +191,7 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 
 ### 2. 主 MPD 合并与腾讯云 CDN Type D 鉴权
 
-1. `480p` 就绪后，Rosales 以 `480p` 清单为基础保留音频组与时间轴，按 `1080p`、`720p`、`480p` 顺序合并已就绪档位并写入版本化主 MPD（`dash/<assetId>/<uploadId>/manifest-<revision>.mpd`）。高档位随后就绪时递增版本并推进发布指针。
+1. 基础档（新资源为 `540p`，历史资源为 `480p`）就绪后，Rosales 以该档清单为基础保留音频组与时间轴，按档位从高到低合并已就绪档位，保留各视频 `Representation` 的 `width` 和 `height`，并写入版本化主 MPD（`dash/<assetId>/<uploadId>/manifest-<revision>.mpd`）。高档位随后就绪时递增版本并推进发布指针。
 2. 播放时，Rosales 通过 `/video/asset/:assetId/manifest` 将 `SegmentTemplate` 展开为 `SegmentList`，为每个初始化文件与媒体分片生成腾讯云 CDN Type D 签名 URL（`?sign=md5(key + encodedPath + t)&t=<十进制签发秒>`）。
 3. 腾讯云 CDN 控制台需开启 **Type D 鉴权**（参数名 `sign` / `t`、十进制时间戳），且控制台配置的有效时长必须与 Rosales 的 `VIDEO_CDN_TTL_SECONDS`（默认 `3600`）一致。
 4. CDN 通过 HTTPS 回源至 DASH 桶自定义域名时保留路径与 `Range` 请求头，并附加自定义回源头 `x-auth-origin`，由 Cloudflare WAF 在源站拦截未携带正确请求头的直连请求。
@@ -179,18 +203,21 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 ### 按需调度机制
 
 * Rosales 配置 `FLY_APP_NAME`、`FLY_API_TOKEN`、`FLY_IMAGE_REF` 及可选的 `FLY_REGION`（默认 `sin`）后，后台调度器每 15 秒扫描待处理、退避到期或租约过期的任务。
-* 发现可领任务且不存在 `carbon-transcode` 实例时，通过 Fly Machines API 创建临时 Machine（`shared-cpu-2x`、4 GB 内存、25 GB 临时 `rootfs`、`auto_destroy = true`）。
+* Rosales 以 Fly Machines API 实际查询到的实例数量为准，为有可领任务的档位创建临时 Machine。同一档位最多一台，并发上限通过 `FLY_MAX_MACHINES` 设为 1 到 3，默认为 3。
+* 每台 Machine 使用 8 个共享 vCPU 和 4 GB 内存。Rosales 注入 `CARBON_TIER` 和 `CARBON_MAX_JOBS=1`，Worker 通过 `X-Carbon-Tier` 请求头指定领取档位。任务处理完成后 Worker 以退出码 `0` 结束，由 Fly 自动销毁（`auto_destroy = true`）。
+* 未设置 `CARBON_MAX_JOBS`、留空或设为 `0` 时，Carbon 保持连续领取任务、复用同源原片缓存、队列为空后退出的行为。
 * 25 GB 临时空间用于满足 8 GiB 原片 + 8 GiB 单档产物 + 2 GiB 余量与镜像开销。新建实例不使用持久 Volume；如曾创建过旧 Volume，移除挂载后请手动删除以免产生闲置存储费用。
 
 ### 部署与上线核对
 
 1. 按 [README](../README.md#部署至-flyio) 在 Fly App 注入 R2 与 `ROSALES_WORKER_TOKEN` Secrets，构建并推送镜像。
-2. 将推送得到的镜像地址写入 Rosales 的 `FLY_IMAGE_REF`。若此前存在常驻试跑 Machine，确认队列清空后使用 `flyctl machine destroy <MACHINE_ID> --app kirakira-carbon` 清理。
+2. 将推送得到的镜像地址写入 Rosales 的 `FLY_IMAGE_REF`，确认 Carbon 已使用新镜像后再由 Rosales 下发 `540p` 任务。若此前存在常驻试跑 Machine，确认队列清空后使用 `flyctl machine destroy <MACHINE_ID> --app kirakira-carbon` 清理。
 3. 上线前建议核对以下核心链路：
    * 前端分片直传 `ETag` 校验与私有原片桶不可公网直连。
    * 单台 Machine 连续领取同源多档任务时复用缓存原片，且队列清空后自动销毁。
+   * 单任务模式下每台 Machine 仅领取一个任务并正常退出，队列中其余任务仍可领取。
    * 失租、`SIGTERM` 与重试回报的幂等及清理行为正常。
-   * `480p` 提前就绪可播放，高档完成后主 MPD 版本递增。
+   * `540p` 提前就绪可播放，高档完成后主 MPD 版本递增，并根据各 `Representation` 的尺寸显示画质标签。
    * 腾讯云 CDN Type D 签名与 `Range`（`206`）正常响应，过期/伪造签名与源站无 `x-auth-origin` 直连返回 `403`。
 
 ## 六、开源与安全

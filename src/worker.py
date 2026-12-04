@@ -108,7 +108,7 @@ class Worker:
     def __init__(self, settings: Settings, stop: threading.Event):
         self.settings = settings
         self.stop = stop
-        self.api = JobAPI(settings.rosales_url, settings.token, settings.http_timeout)
+        self.api = JobAPI(settings.rosales_url, settings.token, settings.http_timeout, tier=settings.tier)
         self.storage = Storage(settings)
         self.cached_job: Job | None = None
 
@@ -229,12 +229,17 @@ class Worker:
             self.cached_job = None
             log("worker", "started")
             cache_root = Path(source_dir)
+            handled = 0
             while not self.stop.is_set():
+                if self.settings.max_jobs is not None and handled >= self.settings.max_jobs:
+                    log("worker", "job_limit", handled=handled)
+                    break
                 started = time.monotonic()
                 job = self.api.claim(self.cached_job.source_key if self.cached_job else None)
                 if job is None:
                     log("claim", "empty", start=started)
                     break
+                handled += 1
                 if not self.stop.is_set():
                     log("claim", "claimed", job, started)
                     self._handle(job, time.monotonic(), cache_root)

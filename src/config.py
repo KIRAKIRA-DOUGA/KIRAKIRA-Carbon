@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .media import TIERS
+
 
 class ConfigError(Exception):
     pass
@@ -36,6 +38,23 @@ def byte_count(name: str, default: int) -> int:
     if value <= 0:
         raise ConfigError(name)
     return value
+
+
+def job_limit(name: str) -> int | None:
+    try:
+        value = int(os.getenv(name) or "0")
+    except ValueError:
+        raise ConfigError(name) from None
+    if value < 0:
+        raise ConfigError(name)
+    return value or None
+
+
+def worker_tier() -> str | None:
+    tier = os.getenv("CARBON_TIER") or None
+    if tier is not None and tier not in TIERS:
+        raise ConfigError("CARBON_TIER")
+    return tier
 
 
 def endpoint(name: str, local_http: bool, *, allow_path: bool = False) -> str:
@@ -88,6 +107,8 @@ class Settings:
     max_job_seconds: float
     renew_seconds: float
     http_timeout: float
+    max_jobs: int | None = None
+    tier: str | None = None
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -112,4 +133,6 @@ class Settings:
             seconds("CARBON_MAX_JOB_SECONDS", 21600),
             seconds("CARBON_RENEW_SECONDS", 20),
             seconds("CARBON_HTTP_TIMEOUT_SECONDS", 10),
+            job_limit("CARBON_MAX_JOBS"),
+            worker_tier(),
         )

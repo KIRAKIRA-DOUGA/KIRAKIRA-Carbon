@@ -1,5 +1,7 @@
 """Run with python -m unittest -v tests.test_acceptance from Carbon's root."""
 
+from __future__ import annotations
+
 import json
 import os
 import signal
@@ -16,6 +18,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.api import APIError, JobAPI
+from src.config import ConfigError, job_limit, worker_tier
+from src.media import (
+    BASE_TIER, TIER_CONFIG, TIER_PROFILES, TIERS,
+    display_short_edge, encode_tier, inspect_source, plan_output, scaled_maxrate,
+)
 from tests.mock_job_api import ROUTE, JobQueue, job_handler, now_ms, running_server
 from tests.mock_s3 import DASH_BUCKET, PLAYBACK_ID, SOURCE_BUCKET, SOURCE_ID, S3Fixture, etag, s3_handler
 
@@ -26,13 +33,15 @@ PLAYBACK_SECRET = "carbon-local-playback-secret"
 NS = "{urn:mpeg:dash:schema:mpd:2011}"
 
 
-def make_sample(path, *, size, rate, seconds, audio=False):
+def make_sample(path, *, size, rate, seconds, audio=False, sar=None):
     args = [
         "ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-f", "lavfi",
         "-i", f"testsrc2=size={size}:rate={rate}:duration={seconds}",
     ]
     if audio:
         args += ["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={seconds}"]
+    if sar is not None:
+        args += ["-vf", f"setsar={sar}"]
     args += ["-c:v", "mpeg4", "-q:v", "5"]
     if audio:
         args += ["-c:a", "aac", "-shortest"]
@@ -69,6 +78,127 @@ def post(base_url, action, body, token=TOKEN):
         return exc.code
 
 
+class TierPlanningTests(unittest.TestCase):
+    def test_profiles_are_ordered_high_to_low(self):
+        order = tuple(profile.name for profile in TIER_PROFILES)
+        short_edges = tuple(profile.short_edge for profile in TIER_PROFILES)
+        self.assertEqual(order[-3:], ("1080p", "720p", "540p"))
+        self.assertEqual(short_edges[-3:], (1080, 720, 540))
+        self.assertEqual(short_edges, tuple(sorted(short_edges, reverse=True)))
+        self.assertEqual(TIER_CONFIG, dict(zip(order, TIER_PROFILES)))
+        self.assertIsInstance(TIERS, frozenset)
+        self.assertEqual(TIERS, frozenset(order))
+        self.assertEqual(BASE_TIER, order[-1])
+
+    def test_plan_output(self):
+        cases = (
+            (2160, (1080, 720, 540)),
+            (1440, (1080, 720, 540)),
+            (1080, (1080, 720, 540)),
+            (1079, (1072, 720, 540)),
+            (960, (960, 720, 540)),
+            (828, (824, 720, 540)),
+            (827, (None, 720, 540)),
+            (800, (None, 720, 540)),
+            (720, (None, 720, 540)),
+            (650, (None, 648, 540)),
+            (621, (None, 616, 540)),
+            (620, (None, None, 540)),
+            (600, (None, None, 540)),
+            (540, (None, None, 540)),
+            (400, (None, None, 400)),
+            (180, (None, None, 176)),
+            (6, (None, None, 6)),
+            (1, (None, None, 2)),
+        )
+        for short, expected in cases:
+            with self.subTest(short=short):
+                actual = tuple(plan_output(tier, short) for tier in ("1080p", "720p", "540p"))
+                self.assertEqual(actual, expected)
+        with self.assertRaises(ValueError):
+            plan_output("unknown", 1080)
+
+    def test_display_short_edge(self):
+        cases = (
+            (1440, 1080, "4:3", 1080),
+            (1440, 1080, "1:2", 720),
+            (1080, 1920, None, 1080),
+            (1440, 1080, "0:1", 1080),
+            (1440, 1080, "1:0", 1080),
+            (1440, 1080, "-1:2", 1080),
+            (1440, 1080, "1:-2", 1080),
+            (1440, 1080, "N/A", 1080),
+            (101, 200, "2:3", 67),
+        )
+        for width, height, sar, expected in cases:
+            with self.subTest(width=width, height=height, sar=sar):
+                video = {"width": width, "height": height}
+                if sar is not None:
+                    video["sample_aspect_ratio"] = sar
+                self.assertEqual(display_short_edge(video), expected)
+
+    def test_scaled_maxrate(self):
+        profile = TIER_CONFIG["1080p"]
+        self.assertEqual(scaled_maxrate(profile, 1080, 30), 4000)
+        self.assertEqual(scaled_maxrate(profile, 1080, 32), 4000)
+        self.assertEqual(scaled_maxrate(profile, 1080, 60), 6000)
+        self.assertEqual(scaled_maxrate(profile, 960, 30), round(4000 * (960 / 1080) ** 2))
+        self.assertEqual(scaled_maxrate(TIER_CONFIG[BASE_TIER], 8, 30), 300)
+
+
+class SettingsTests(unittest.TestCase):
+    def test_job_limit(self):
+        name = "CARBON_MAX_JOBS"
+        for env, expected in (({}, None), ({name: ""}, None), ({name: "0"}, None), ({name: "2"}, 2)):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(job_limit(name), expected)
+        for value in ("-1", "1.5", "invalid"):
+            with self.subTest(value=value), patch.dict(os.environ, {name: value}):
+                with self.assertRaisesRegex(ConfigError, name):
+                    job_limit(name)
+
+    def test_worker_tier(self):
+        name = "CARBON_TIER"
+        for env, expected in (({}, None), ({name: ""}, None), ({name: BASE_TIER}, BASE_TIER)):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(worker_tier(), expected)
+        with patch.dict(os.environ, {name: "unknown"}):
+            with self.assertRaisesRegex(ConfigError, name):
+                worker_tier()
+
+
+class EncodeTierTests(unittest.TestCase):
+    def test_output_dimensions_follow_display_short_edge(self):
+        cases = (
+            ("1280x960", None, (("1080p", (1280, 960)), ("720p", (960, 720)))),
+            ("1422x800", None, (("1080p", None),)),
+            ("1080x1920", None, (("720p", (720, 1280)),)),
+            ("1440x1080", "4/3", (("1080p", (1920, 1080)),)),
+            ("1440x960", "1/2", (("720p", (720, 960)),)),
+        )
+        with tempfile.TemporaryDirectory(prefix="carbon-encode-") as directory:
+            root = Path(directory)
+            for size, sar, outputs in cases:
+                source = root / f"{size}.mp4"
+                make_sample(source, size=size, rate=4, seconds=1, sar=sar)
+                if sar is not None:
+                    self.assertEqual(inspect_source(source)[0]["sample_aspect_ratio"], sar.replace("/", ":"))
+                for tier, dimensions in outputs:
+                    with self.subTest(size=size, sar=sar, tier=tier):
+                        output = root / f"{size}-{tier}"
+                        result = encode_tier(source, output, tier, timeout_seconds=30)
+                        if dimensions is None:
+                            self.assertEqual(result, ("skipped", None, set()))
+                            self.assertFalse(output.exists())
+                            continue
+                        self.assertEqual(result[0], "ready")
+                        manifest = ET.parse(output / f"manifest-{tier}.mpd")
+                        rep, = manifest.findall(".//" + NS + "Representation")
+                        self.assertEqual(rep.get("id"), tier)
+                        self.assertEqual((int(rep.attrib["width"]), int(rep.attrib["height"])), dimensions)
+                        self.assertEqual(rep.get("sar", "1:1"), "1:1")
+
+
 class CarbonAcceptance(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="carbon-acceptance-")
@@ -99,6 +229,8 @@ class CarbonAcceptance(unittest.TestCase):
             "CARBON_MIN_FREE_BYTES": str(1024 * 1024),
             "CARBON_MAX_SOURCE_SECONDS": "60",
             "CARBON_MAX_JOB_SECONDS": "90",
+            "CARBON_MAX_JOBS": "",
+            "CARBON_TIER": "",
             "CARBON_RENEW_SECONDS": "0.2",
             "CARBON_HTTP_TIMEOUT_SECONDS": "5",
             **overrides,
@@ -150,7 +282,7 @@ class CarbonAcceptance(unittest.TestCase):
             if video:
                 self.assertTrue(codec.startswith("av01"), codec)
                 self.assertEqual(min(int(rep.attrib["width"]), int(rep.attrib["height"])),
-                                 short_edge or {"480p": 180, "720p": 720, "1080p": 1080}[job["tier"]])
+                                 short_edge or {"540p": 176, "720p": 720, "1080p": 1080}[job["tier"]])
             else:
                 self.assertEqual(rep_id, "audio")
                 self.assertEqual(codec.lower(), "opus")
@@ -196,7 +328,7 @@ class CarbonAcceptance(unittest.TestCase):
         storage = S3Fixture()
         storage.sources[key] = data
         queue = JobQueue([], TOKEN)
-        job = make_job("wake", "480p", key, data)
+        job = make_job("wake", "540p", key, data)
         dispatch = queue.dispatch
 
         def enqueue_after_empty_claim(action, body):
@@ -222,6 +354,58 @@ class CarbonAcceptance(unittest.TestCase):
             self.assertEqual(len(commits), 1)
             self.assert_ready(commits[0]["job"], commits[0]["result"], storage)
 
+    def test_job_limit_leaves_second_job_queued(self):
+        data = make_sample(self.root / "sample.mp4", size="320x180", rate=12, seconds=1)
+        key = "source/job-limit-upload"
+        storage = S3Fixture()
+        storage.sources[key] = data
+        jobs = [make_job(job_id, "540p", key, data) for job_id in ("first", "second")]
+        queue = JobQueue(jobs, TOKEN)
+
+        with running_server(job_handler(queue)) as jobs_url, running_server(s3_handler(storage)) as s3_url:
+            with self.worker(jobs_url, s3_url, CARBON_MAX_JOBS="1") as (process, logfile):
+                self.assertEqual(process.wait(timeout=30), 0, logfile.read_text(errors="replace"))
+                self.wait_for_cleanup(logfile)
+                log = [json.loads(line) for line in logfile.read_text().splitlines()]
+                self.assertIn({"stage": "worker", "outcome": "job_limit", "handled": 1}, log)
+
+        self.assertEqual([e["job"]["jobId"] for e in queue.events if e["kind"] == "claimed"], ["first"])
+        commits = [e for e in queue.events if e["kind"] == "result_committed"]
+        self.assertEqual(len(commits), 1)
+        self.assert_ready(commits[0]["job"], commits[0]["result"], storage)
+        self.assertEqual(queue.done, {"first"})
+        self.assertEqual(queue.jobs["second"], jobs[1])
+        self.assertNotIn("second", queue.leases)
+
+    def test_tier_worker_leaves_other_tiers_queued(self):
+        data = make_sample(self.root / "sample.mp4", size="320x180", rate=12, seconds=1)
+        key = "source/scoped-tier-upload"
+        storage = S3Fixture()
+        storage.sources[key] = data
+        other = make_job("other-tier", "720p", key, data)
+        matching = make_job("matching-tier", BASE_TIER, key, data)
+        queue = JobQueue([other, matching], TOKEN)
+
+        with running_server(job_handler(queue)) as jobs_url, running_server(s3_handler(storage)) as s3_url:
+            with self.worker(jobs_url, s3_url, CARBON_TIER=BASE_TIER) as (process, logfile):
+                self.assertEqual(process.wait(timeout=30), 0, logfile.read_text(errors="replace"))
+
+        self.assertEqual([e["job"]["jobId"] for e in queue.events if e["kind"] == "claimed"], ["matching-tier"])
+        commits = [e for e in queue.events if e["kind"] == "result_committed"]
+        self.assertEqual(len(commits), 1)
+        self.assert_ready(commits[0]["job"], commits[0]["result"], storage)
+        self.assertEqual(queue.done, {"matching-tier"})
+        self.assertNotIn("other-tier", queue.leases)
+
+    def test_tier_claim_rejects_mismatched_response(self):
+        fixture = make_job("other-tier", "720p", "source/scoped-tier-upload", b"sample")
+        queue = JobQueue([fixture], TOKEN)
+        _, claimed = queue.dispatch("claim", {})
+        api = JobAPI("https://rosales.example", TOKEN, 1, tier=BASE_TIER)
+        with patch.object(api, "_post", return_value=(200, claimed)):
+            with self.assertRaisesRegex(APIError, "invalid_claim"):
+                api.claim()
+
     def test_unavailable_claim_api_exits_after_one_request(self):
         queue = JobQueue([], TOKEN)
         storage = S3Fixture()
@@ -234,7 +418,7 @@ class CarbonAcceptance(unittest.TestCase):
         self.assertFalse(storage.uploads)
 
     def test_claim_requires_separate_source_and_dash_prefixes(self):
-        fixture = make_job("prefixes", "480p", "source/上传/画面 01.mp4", b"sample")
+        fixture = make_job("prefixes", "540p", "source/上传/画面 01.mp4", b"sample")
         queue = JobQueue([fixture], TOKEN)
         _, claimed = queue.dispatch("claim", {})
         api = JobAPI("https://rosales.example", TOKEN, 1)
@@ -249,7 +433,7 @@ class CarbonAcceptance(unittest.TestCase):
                     with self.assertRaisesRegex(APIError, "invalid_claim"):
                         api.claim()
 
-        for base in ("source/480p/", "/dash/480p/", "dash-other/480p/", "dash/../480p/"):
+        for base in ("source/540p/", "/dash/540p/", "dash-other/540p/", "dash/../540p/"):
             with self.subTest(outputPrefix=base):
                 self.assertFalse(JobQueue.valid_fixture({**fixture, "outputPrefix": base}))
                 prefix = f"{base}{claimed['leaseId']}/"
@@ -269,9 +453,9 @@ class CarbonAcceptance(unittest.TestCase):
         storage.sources.update({"source/upload-a": audio_data, silent_key: silent_data,
                                 "source/upload-c": high_data})
         jobs = [
-            make_job("audio", "480p", "source/upload-a", audio_data),
-            make_job("silent", "480p", silent_key, silent_data),
-            make_job("high-base", "480p", "source/upload-c", high_data),
+            make_job("audio", "540p", "source/upload-a", audio_data),
+            make_job("silent", "540p", silent_key, silent_data),
+            make_job("high-base", "540p", "source/upload-c", high_data),
             make_job("skip", "1080p", "source/upload-a", audio_data),
             make_job("720p", "720p", "source/upload-c", high_data),
             make_job("1080p", "1080p", "source/upload-c", high_data),
@@ -290,7 +474,7 @@ class CarbonAcceptance(unittest.TestCase):
         self.assert_ready(results["audio"]["job"], results["audio"]["result"], storage,
                           audio=True, multi_segment=True)
         self.assert_ready(results["high-base"]["job"], results["high-base"]["result"], storage,
-                          audio=True, short_edge=480)
+                          audio=True, short_edge=540)
         for job_id in ("silent", "720p", "1080p"):
             self.assert_ready(results[job_id]["job"], results[job_id]["result"], storage)
         skipped = results["skip"]
@@ -309,7 +493,7 @@ class CarbonAcceptance(unittest.TestCase):
         storage = S3Fixture()
         storage.sources["source/restart-upload"] = data
         storage.allow_get.clear()
-        queue = JobQueue([make_job("restart", "480p", "source/restart-upload", data)], TOKEN, lease_seconds=3)
+        queue = JobQueue([make_job("restart", "540p", "source/restart-upload", data)], TOKEN, lease_seconds=3)
         with running_server(job_handler(queue)) as jobs_url, running_server(s3_handler(storage)) as s3_url:
             try:
                 self.assertEqual(post(jobs_url, "claim", {}, token="wrong"), 403)
@@ -384,9 +568,9 @@ class CarbonAcceptance(unittest.TestCase):
         data = b"this object is neither a video container nor a supported playlist"
         storage.sources.update({"source/bad-etag": data, "source/bad-size": data, "source/invalid": data})
         jobs = [
-            make_job("etag", "480p", "source/bad-etag", data, sourceEtag=etag(b"different")),
-            make_job("size", "480p", "source/bad-size", data, sourceSize=len(data) + 1),
-            make_job("invalid", "480p", "source/invalid", data),
+            make_job("etag", "540p", "source/bad-etag", data, sourceEtag=etag(b"different")),
+            make_job("size", "540p", "source/bad-size", data, sourceSize=len(data) + 1),
+            make_job("invalid", "540p", "source/invalid", data),
         ]
         queue = JobQueue(jobs, TOKEN)
         with running_server(job_handler(queue)) as jobs_url, running_server(s3_handler(storage)) as s3_url:
@@ -409,7 +593,7 @@ class CarbonAcceptance(unittest.TestCase):
         storage = S3Fixture()
         storage.sources["source/retry-upload"] = data
         storage.fail_get_count = 1
-        queue = JobQueue([make_job("network", "480p", "source/retry-upload", data)], TOKEN)
+        queue = JobQueue([make_job("network", "540p", "source/retry-upload", data)], TOKEN)
         with running_server(job_handler(queue)) as jobs_url, running_server(s3_handler(storage)) as s3_url:
             with patch("tests.mock_job_api.now_ms", return_value=now_ms()):
                 with self.worker(jobs_url, s3_url, "first-attempt") as (first, logfile):
@@ -429,7 +613,7 @@ class CarbonAcceptance(unittest.TestCase):
         data = make_sample(self.root / "sample.mp4", size="320x180", rate=12, seconds=1)
         storage = S3Fixture()
         storage.sources["source/limits-upload"] = data
-        job = make_job("limits", "480p", "source/limits-upload", data)
+        job = make_job("limits", "540p", "source/limits-upload", data)
         cases = [
             ("CARBON_MAX_SOURCE_BYTES", "1", "source_too_large", False, 0),
             ("CARBON_MAX_SOURCE_SECONDS", "0.01", "source_duration_limit", False, 1),
@@ -462,8 +646,8 @@ class CarbonAcceptance(unittest.TestCase):
         storage.sources["source/stop-upload"] = data
         storage.allow_get.clear()
         queue = JobQueue([
-            make_job("one", "480p", "source/stop-upload", data),
-            make_job("two", "480p", "source/stop-upload", data),
+            make_job("one", "540p", "source/stop-upload", data),
+            make_job("two", "540p", "source/stop-upload", data),
         ], TOKEN)
         with running_server(job_handler(queue)) as jobs_url, running_server(s3_handler(storage)) as s3_url:
             try:

@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from src.api import Job
+from src.media import BASE_TIER, TIERS
 
 
 ROUTE = "/video/asset/carbon/jobs"
@@ -83,13 +84,13 @@ class JobQueue:
             if not requeue:
                 self.done.add(job_id)
 
-    def dispatch(self, action, body):
+    def dispatch(self, action, body, *, tier=None):
         if not isinstance(body, dict):
             return 400, {"error": "invalid_request"}
         with self.changed:
             now = now_ms()
             if action == "claim":
-                return self.claim(body, now)
+                return self.claim(body, now, tier=tier)
             job_id = body.get("jobId")
             lease_id = body.get("leaseId")
             if not isinstance(job_id, str) or not isinstance(lease_id, str):
@@ -110,14 +111,18 @@ class JobQueue:
                 return 200, {"leaseUntil": lease["leaseUntil"]}
             return self.result(body, lease, now)
 
-    def claim(self, body, now):
+    def claim(self, body, now, *, tier=None):
         preferred = body.get("sourceKey")
         if set(body) - {"sourceKey"} or ("sourceKey" in body and not isinstance(preferred, str)):
+            return 400, {"error": "invalid_request"}
+        if tier is not None and tier not in TIERS:
             return 400, {"error": "invalid_request"}
         candidates = self.jobs.items()
         if preferred:
             candidates = sorted(candidates, key=lambda entry: entry[1]["sourceKey"] != preferred)
         for job_id, job in candidates:
+            if tier is not None and job["tier"] != tier:
+                continue
             lease = self.leases.get(job_id)
             if job_id in self.done or self.queued_after.get(job_id, 0) > now:
                 continue
@@ -141,7 +146,7 @@ class JobQueue:
         status = body.get("status")
         basic = {"jobId", "leaseId", "status"}
         if status == "skipped":
-            return (set(body) == basic | {"reason"} and lease["tier"] != "480p"
+            return (set(body) == basic | {"reason"} and lease["tier"] != BASE_TIER
                     and body["reason"] == "source_resolution")
         if status == "failed":
             error = body.get("error")
@@ -231,7 +236,12 @@ def job_handler(queue):
             except (TypeError, ValueError):
                 self.respond(400, {"error": "invalid_json"})
                 return
-            self.respond(*queue.dispatch(actions[self.path], body))
+            action = actions[self.path]
+            tier = self.headers.get("X-Carbon-Tier") if action == "claim" else None
+            if tier is None:
+                self.respond(*queue.dispatch(action, body))
+            else:
+                self.respond(*queue.dispatch(action, body, tier=tier))
 
     return Handler
 

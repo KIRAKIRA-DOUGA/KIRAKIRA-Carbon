@@ -22,7 +22,9 @@ flowchart LR
     CDN -->|"x-auth-origin 回源"| R2Dash
 ```
 
-队列清空后 Carbon 自动退出，由 Fly 销毁临时 Machine；投稿审核、主 MPD 合成与播放签名均由 Rosales 负责。
+Carbon 按 `540p`、`720p`、`1080p` 档位处理视频，以校正 SAR 后的显示短边选择输出尺寸。短于档位目标时，符合条件的源保留原生分辨率并对齐短边。基础档 `540p` 在源片有音轨时输出音频。
+
+Carbon 默认连续领取任务并复用同源原片缓存，队列清空后自动退出。Rosales 可为每档任务启动一台 Machine 并注入 `CARBON_MAX_JOBS=1`，使 Carbon 处理一个任务后正常退出。Fly 销毁退出的临时 Machine，Rosales 负责投稿审核、主 MPD 合成与播放签名。
 
 ## 文档
 
@@ -33,7 +35,7 @@ flowchart LR
 
 ### 1. 环境准备
 
-需要 **Python 3.12**（或兼容版本），以及在 `PATH` 中可用的 `ffprobe` 与包含 `libsvtav1`、`libopus` 的 `ffmpeg`。
+需要 **Python 3.11 或更新版本**，以及在 `PATH` 中可用的 `ffprobe` 与包含 `libsvtav1`、`libopus` 的 `ffmpeg`。容器使用 Python 3.12。
 
 ```sh
 python -m venv .venv
@@ -68,7 +70,7 @@ python -m venv .venv
 ./.venv/bin/python -m unittest -v tests.test_acceptance
 ```
 
-验收套件会自动启动环回 Job API 与 S3 模拟服务，使用真实 FFmpeg 验证 `480p` / `720p` / `1080p` 分档压制、6 秒 DASH 分片、租约续租/失效中断、重试幂等、异常重启与临时目录清理。
+验收套件会自动启动环回 Job API 与 S3 模拟服务，使用真实 FFmpeg 验证 `540p` / `720p` / `1080p` 分档、原生分辨率保留、横竖屏缩放、SAR 校正与 6 秒 DASH 分片。套件还覆盖单任务退出、原片缓存复用、租约续租与失效中断、重试幂等、异常重启与临时目录清理。
 
 如需单独联调，可手动启动内置模拟 Job API（`jobs.json` 中的 `outputPrefix` 以 `dash/` 开头、以 `/<tier>/` 结尾）：
 
@@ -98,7 +100,7 @@ docker run --rm --mount "type=bind,source=$($PWD.Path)\tests,target=/app/tests,r
 
 ### 部署至 Fly.io
 
-[`fly.toml`](fly.toml) 默认配置为新加坡区域（`sin`）、`shared-cpu-2x`、4 GB 内存、临时 `rootfs`（`persist_rootfs = "never"`）及 `restart.policy = "never"`。worker 仅主动外连 Rosales 与 R2，无需暴露公网端口。
+[`fly.toml`](fly.toml) 配置了新加坡区域（`sin`）、临时 `rootfs`（`persist_rootfs = "never"`）及 `restart.policy = "never"`。Rosales 通过 Fly Machines API 按档位创建临时实例，每台使用 8 个共享 vCPU 和 4 GB 内存，最多同时运行 3 台。Worker 仅主动外连 Rosales 与 R2，无需暴露公网端口。
 
 ```powershell
 flyctl auth login

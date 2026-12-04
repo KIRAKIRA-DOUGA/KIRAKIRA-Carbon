@@ -8,11 +8,12 @@ from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from .media import TIERS
+
 
 API_PATH = "/video/asset/carbon/jobs"
 IDENTIFIER = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 ETAG = re.compile(r"[\x21\x23-\x7e]{1,128}")
-TIERS = {"480p", "720p", "1080p"}
 SOURCE_PREFIX = "source/"
 OUTPUT_PREFIX = "dash/"
 
@@ -103,16 +104,20 @@ class NoRedirects(HTTPRedirectHandler):
 
 
 class JobAPI:
-    def __init__(self, base_url: str, token: str, timeout: float):
+    def __init__(self, base_url: str, token: str, timeout: float, *, tier: str | None = None):
         self.base_url = base_url
         self.token = token
         self.timeout = timeout
+        self.tier = tier
         self.opener = build_opener(ProxyHandler({}), NoRedirects())
 
     def _post(self, action: str, body: dict) -> tuple[int, dict | None]:
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        if action == "claim" and self.tier is not None:
+            headers["X-Carbon-Tier"] = self.tier
         request = Request(
             f"{self.base_url}{API_PATH}/{action}", data=json.dumps(body).encode("utf-8"),
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
@@ -146,9 +151,12 @@ class JobAPI:
             return None
         if status == 200:
             try:
-                return Job.parse(body)
+                job = Job.parse(body)
             except (KeyError, TypeError, ValueError):
                 pass
+            else:
+                if self.tier is None or job.tier == self.tier:
+                    return job
         raise APIError("invalid_claim")
 
     def renew(self, job: Job) -> int | None:

@@ -16,6 +16,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from copy import deepcopy
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable
@@ -23,19 +24,70 @@ from typing import Callable
 # A source is a single local media object. Disallow playlists and network inputs.
 INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,avi,flv,mpegts,mpeg,ogg"]
 SEG_DURATION = 6
-# Short edge, CRF, <=32fps and high-fps peak kbps, preset, maximum FPS, maximum QP.
-TIER_CONFIG = {
-    "1080p": (1080, 30, 4000, 6000, 6, 60, 48),
-    "720p": (720, 32, 2000, 3000, 6, 60, 48),
-    "480p": (480, 34, 1000, 1000, 6, 30, 50),
-}
-FALLBACK_CRF = 34
-FALLBACK_MAXRATE = 800
 HIGH_FPS_THRESHOLD = 32
 AUDIO_LOSSLESS_CODECS = {"flac", "alac", "wavpack", "truehd", "mlp", "ape", "tta"}
 AUDIO_BITRATE_RANGE = {1: (32, 80), 2: (48, 160)}
 NS = "{urn:mpeg:dash:schema:mpd:2011}"
 ET.register_namespace("", NS[1:-1])
+
+
+@dataclass(frozen=True)
+class TierProfile:
+    name: str
+    short_edge: int
+    crf: int
+    maxrate_kbps: int
+    high_fps_maxrate_kbps: int
+    preset: int
+    max_fps: int
+    max_qp: int
+
+
+TIER_PROFILES = (
+    TierProfile("1080p", 1080, 30, 4000, 6000, 6, 60, 48),
+    TierProfile("720p", 720, 32, 2000, 3000, 6, 60, 48),
+    TierProfile("540p", 540, 33, 1200, 1500, 6, 30, 50),
+)
+TIER_CONFIG = {profile.name: profile for profile in TIER_PROFILES}
+TIERS = frozenset(TIER_CONFIG)
+BASE_TIER = TIER_PROFILES[-1].name
+
+
+def plan_output(tier: str, short: int) -> int | None:
+    """Return the output short edge, or None when the tier should be skipped."""
+    profile = TIER_CONFIG.get(tier)
+    if profile is None:
+        raise ValueError("unsupported tier")
+    if short >= profile.short_edge:
+        return profile.short_edge
+    if tier != BASE_TIER:
+        next_profile = TIER_PROFILES[TIER_PROFILES.index(profile) + 1]
+        # Compare against 1.15 times the next short edge with exact arithmetic.
+        if short * 100 < next_profile.short_edge * 115:
+            return None
+    aligned = short // 8 * 8
+    return aligned if aligned >= 8 else max(2, short // 2 * 2)
+
+
+def display_short_edge(video: dict) -> int:
+    sar = Fraction(1)
+    value = video.get("sample_aspect_ratio")
+    if isinstance(value, str):
+        try:
+            numerator, denominator = map(int, value.split(":"))
+        except ValueError:
+            pass
+        else:
+            if numerator > 0 and denominator > 0:
+                sar = Fraction(numerator, denominator)
+    return int(min(int(video["width"]) * sar, int(video["height"])))
+
+
+def scaled_maxrate(profile: TierProfile, out_short: int, fps: float | Fraction) -> int:
+    maxrate = profile.high_fps_maxrate_kbps if fps > HIGH_FPS_THRESHOLD else profile.maxrate_kbps
+    if out_short < profile.short_edge:
+        return max(300, round(maxrate * (out_short / profile.short_edge) ** 2))
+    return maxrate
 
 
 class InvalidVideo(ValueError):
@@ -281,40 +333,39 @@ def encode_tier(
     if max_duration_seconds is not None and duration > max_duration_seconds:
         raise VideoDurationLimit("source exceeds duration limit")
     try:
-        short = min(int(video["width"]), int(video["height"]))
+        short = display_short_edge(video)
         source_fps = Fraction(video["avg_frame_rate"]) if video["avg_frame_rate"] != "0/0" else Fraction(30)
     except (ValueError, TypeError, KeyError, ZeroDivisionError):
         raise InvalidVideo("invalid source dimensions or frame rate") from None
     if source_fps <= 0 or short <= 0:
         raise InvalidVideo("invalid source dimensions or frame rate")
-    target_short, crf, lo_rate, hi_rate, preset, max_fps, max_qp = TIER_CONFIG[tier]
-    fps = min(source_fps, max_fps)
-    if tier != "480p" and short < target_short:
+    out_short = plan_output(tier, short)
+    if out_short is None:
         return "skipped", None, set()
 
-    maxrate = hi_rate if fps > HIGH_FPS_THRESHOLD else lo_rate
-    if tier == "480p" and short < 480:
-        target_short = max(2, short // 2 * 2)
-        crf = FALLBACK_CRF
-        maxrate = FALLBACK_MAXRATE
-
+    profile = TIER_CONFIG[tier]
+    fps = min(source_fps, profile.max_fps)
+    maxrate = scaled_maxrate(profile, out_short, fps)
+    display_width = "iw*sar"
+    landscape = f"gte({display_width},ih)"
     scale = (
         r"setsar=sar=if(gt(sar\,0)\,sar\,1):max=65535,"
-        f"scale='if(gte(iw,ih),-2,{target_short})':'if(gte(iw,ih),{target_short},-2)',"
-        f"fps={fps},format=yuv420p10le"
+        f"scale='if({landscape},2*round({out_short}*{display_width}/(2*ih)),{out_short})':"
+        f"'if({landscape},{out_short},2*round({out_short}*ih/(2*{display_width})))',"
+        f"setsar=1,fps={fps},format=yuv420p10le"
     )
     args = [
         "ffmpeg", "-nostdin", "-v", "warning", *INPUT, "-i", str(source.resolve()),
         "-map", f"0:{video['index']}", "-filter:v:0", scale,
-        "-crf:v:0", str(crf), "-maxrate:v:0", f"{maxrate}k",
+        "-crf:v:0", str(profile.crf), "-maxrate:v:0", f"{maxrate}k",
         "-force_key_frames:v:0", f"expr:gte(t,n_forced*{SEG_DURATION})",
-        "-c:v", "libsvtav1", "-preset", str(preset),
-        "-svtav1-params", f"rc=0:mbr-overshoot-pct=50:tune=0:enable-qm=1:qm-min=8:max-qp={max_qp}",
+        "-c:v", "libsvtav1", "-preset", str(profile.preset),
+        "-svtav1-params", f"rc=0:mbr-overshoot-pct=50:tune=0:enable-qm=1:qm-min=8:max-qp={profile.max_qp}",
         "-g", str(max(1, round(float(fps) * SEG_DURATION))),
     ]
 
     sets = "id=0,streams=v"
-    has_audio = tier == "480p" and audio is not None
+    has_audio = tier == BASE_TIER and audio is not None
     if has_audio:
         audio_channels, audio_kbps = select_audio_encoding(audio)
         args += [
