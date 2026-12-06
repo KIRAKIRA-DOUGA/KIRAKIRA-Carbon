@@ -966,7 +966,7 @@ func TestRestartReclaimsAndRejectsOldLease(t *testing.T) {
 	if len(orphaned) == 0 {
 		t.Fatal("killed worker left no task directories")
 	}
-	// A dispatcher wakes the Machine when the interrupted lease is eligible again.
+	// The scheduler restarts a worker node when the interrupted lease is eligible again.
 	if until, ok := queue.LeaseUntil("restart"); ok {
 		time.Sleep(time.Duration(max(0, until-testsupport.RealNowMs())) * time.Millisecond)
 	}

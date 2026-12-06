@@ -14,11 +14,19 @@ import (
 type JobFailure struct {
 	Code      string
 	Retryable bool
+	// Detail is a non-secret diagnostic (for example the storage HTTP status and error code) that is
+	// logged but not reported to Rosales.
+	Detail string
 }
 
-func (f *JobFailure) Error() string { return f.Code }
+func (f *JobFailure) Error() string {
+	if f.Detail != "" {
+		return f.Code + ": " + f.Detail
+	}
+	return f.Code
+}
 
-func failure(code string, retryable bool) error { return &JobFailure{code, retryable} }
+func failure(code string, retryable bool) error { return &JobFailure{Code: code, Retryable: retryable} }
 
 // LeaseLost means Rosales no longer recognizes this lease.
 type LeaseLost struct{}
@@ -33,9 +41,9 @@ func (Stopping) Error() string { return "stopping" }
 // localFailure maps a local I/O error to a retryable job failure.
 func localFailure(err error) *JobFailure {
 	if isNoSpace(err) {
-		return &JobFailure{"disk_space", true}
+		return &JobFailure{Code: "disk_space", Retryable: true}
 	}
-	return &JobFailure{"local_io", true}
+	return &JobFailure{Code: "local_io", Retryable: true}
 }
 
 func isNoSpace(err error) bool {

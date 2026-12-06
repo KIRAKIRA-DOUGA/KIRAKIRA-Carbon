@@ -91,3 +91,51 @@ func TestFromEnvRequiresSeparateBuckets(t *testing.T) {
 		t.Fatal("zero renew interval accepted")
 	}
 }
+
+func TestEncoderAndCredentialSettings(t *testing.T) {
+	base := map[string]string{
+		"ROSALES_BASE_URL": "https://rosales.example", "ROSALES_WORKER_TOKEN": "token",
+		"R2_ENDPOINT_URL": "https://r2.example", "R2_SOURCE_BUCKET": "source", "R2_DASH_BUCKET": "dash",
+	}
+	for key, value := range base {
+		t.Setenv(key, value)
+	}
+	for _, key := range []string{"R2_SOURCE_ACCESS_KEY_ID", "R2_SOURCE_SECRET_ACCESS_KEY", "R2_PLAYBACK_ACCESS_KEY_ID", "R2_PLAYBACK_SECRET_ACCESS_KEY"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("CARBON_R2_CREDENTIALS", "rosales")
+	t.Setenv("CARBON_VIDEO_ENCODER", "av1_nvenc")
+	t.Setenv("CARBON_NVENC_PROFILE", "")
+	t.Setenv("CARBON_REQUIRE_NVENC", "true")
+	settings, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !settings.RosalesCredentials || !settings.RequireNVENC || settings.Video.Encoder != "av1_nvenc" || settings.Video.NVENCProfile != "balanced" {
+		t.Fatalf("settings %+v", settings)
+	}
+	for name, value := range map[string]string{
+		"CARBON_VIDEO_ENCODER": "hevc_nvenc", "CARBON_NVENC_PROFILE": "turbo",
+		"CARBON_REQUIRE_NVENC": "yes", "CARBON_R2_CREDENTIALS": "sts",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			var configErr *Error
+			if _, err := FromEnv(); !errors.As(err, &configErr) {
+				t.Fatalf("%s=%s accepted", name, value)
+			}
+		})
+	}
+	t.Run("no CPU fallback", func(t *testing.T) {
+		t.Setenv("CARBON_VIDEO_ENCODER", "libsvtav1")
+		if _, err := FromEnv(); err == nil {
+			t.Fatal("CARBON_REQUIRE_NVENC accepted libsvtav1")
+		}
+	})
+	t.Run("long-lived keys refused", func(t *testing.T) {
+		t.Setenv("R2_PLAYBACK_SECRET_ACCESS_KEY", "permanent")
+		if _, err := FromEnv(); err == nil {
+			t.Fatal("rosales credential mode accepted a long-lived key")
+		}
+	})
+}

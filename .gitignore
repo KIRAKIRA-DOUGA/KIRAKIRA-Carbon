@@ -6,9 +6,10 @@
 /carbon.exe
 /carbon-smoke
 /carbon-smoke.exe
+/scripts
 *.test
 *.test.exe
 
 .wrangler
-.fly
 .DS_Store
+.venv/

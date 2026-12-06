@@ -30,6 +30,8 @@ type EncodeOptions struct {
 	Check              Check
 	Timeout            time.Duration
 	MaxDurationSeconds float64
+	// Video selects the AV1 encoder; the zero value keeps libsvtav1.
+	Video VideoEncoding
 }
 
 func ratString(value *big.Rat) string {
@@ -111,22 +113,22 @@ func EncodeTier(source, output, tier string, options EncodeOptions) (Outcome, er
 	scale := `setsar=sar=if(gt(sar\,0)\,sar\,1):max=65535,` +
 		fmt.Sprintf("scale='if(%s,2*round(%d*%s/(2*ih)),%d)':", landscape, outShort, displayWidth, outShort) +
 		fmt.Sprintf("'if(%s,%d,2*round(%d*ih/(2*%s)))',", landscape, outShort, outShort, displayWidth) +
-		fmt.Sprintf("setsar=1,fps=%s,format=yuv420p10le", ratString(fps))
+		fmt.Sprintf("setsar=1,fps=%s,format=%s", ratString(fps), options.Video.pixelFormat())
 	absoluteSource, err := filepath.Abs(source)
 	if err != nil {
 		return Outcome{}, err
 	}
 	gop := int(math.RoundToEven(fpsFloat * SegDuration))
+	videoArgs, err := VideoEncoderArgs(options.Video, profile, maxrate, gop)
+	if err != nil {
+		return Outcome{}, err
+	}
 	args := append([]string{"ffmpeg", "-nostdin", "-v", "warning"}, Input...)
 	args = append(args,
 		"-i", absoluteSource,
 		"-map", fmt.Sprintf("0:%d", video.Index), "-filter:v:0", scale,
-		"-crf:v:0", strconv.Itoa(profile.CRF), "-maxrate:v:0", fmt.Sprintf("%dk", maxrate),
-		"-force_key_frames:v:0", fmt.Sprintf("expr:gte(t,n_forced*%d)", SegDuration),
-		"-c:v", "libsvtav1", "-preset", strconv.Itoa(profile.Preset),
-		"-svtav1-params", fmt.Sprintf("rc=0:mbr-overshoot-pct=50:tune=0:enable-qm=1:qm-min=8:max-qp=%d", profile.MaxQP),
-		"-g", strconv.Itoa(max(1, gop)),
 	)
+	args = append(args, videoArgs...)
 
 	sets := "id=0,streams=v"
 	hasAudio := tier == BaseTier && audio != nil
@@ -165,12 +167,16 @@ func EncodeTier(source, output, tier string, options EncodeOptions) (Outcome, er
 	}
 	// The wrapper can log an unsupported SVT option and continue encoding.
 	if bytes.Contains(diagnostics, []byte("Error parsing option")) {
-		return Outcome{}, invalidOutput("FFmpeg rejected an SVT-AV1 option")
+		return Outcome{}, invalidOutput("FFmpeg rejected an encoder option")
 	}
 	if code < 0 {
 		return Outcome{}, invalidOutput("FFmpeg terminated unexpectedly")
 	}
 	if code != 0 {
+		// A hardware encoder that fails to open is a node problem, not a bad source.
+		if options.Video.encoder() == EncoderNVENCAV1 && nvencOpenFailure(diagnostics) {
+			return Outcome{}, &EncoderUnavailable{"av1_nvenc failed to initialize"}
+		}
 		return Outcome{}, invalidVideo("FFmpeg failed to encode the source")
 	}
 

@@ -1,12 +1,10 @@
 # KIRAKIRA-Carbon
 
-KIRAKIRA-Carbon，一个按需运行的视频转码 Worker（配合 [KIRAKIRA-Rosales](https://github.com/KIRAKIRA-DOUGA/KIRAKIRA-Rosales) 与 Fly.io）。
+KIRAKIRA-Carbon，一个配合 [KIRAKIRA-Rosales](https://github.com/KIRAKIRA-DOUGA/KIRAKIRA-Rosales) 的按需视频压制服务，运行在 GPU 集群上。
 
 [![Go](https://img.shields.io/badge/-Go%201.27-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
 [![FFmpeg](https://img.shields.io/badge/-FFmpeg%208.1-007808?style=flat-square&logo=ffmpeg&logoColor=white)](https://ffmpeg.org/)
 [![Docker](https://img.shields.io/badge/-Docker-2496ED?style=flat-square&logo=docker&logoColor=white)](https://www.docker.com/)
-[![Fly.io](https://img.shields.io/badge/-Fly.io-7B3FE4?style=flat-square&logo=fly.io&logoColor=white)](https://fly.io/)
-[![Cloudflare R2](https://img.shields.io/badge/-Cloudflare%20R2-F6821F?style=flat-square&logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/r2/)
 [![License](https://img.shields.io/badge/LICENSE-AGPL--3.0-green?style=flat-square)](LICENSE)
 
 ## 贡献
@@ -19,23 +17,23 @@ KIRAKIRA-Carbon，一个按需运行的视频转码 Worker（配合 [KIRAKIRA-Ro
 
 ```mermaid
 flowchart LR
-    Browser["前端投稿"] -->|"分片直传原片"| R2Source["R2 原片桶 (source/)"]
-    Rosales["KIRAKIRA-Rosales"] -->|"按档位拉起临时 Machine"| Fly["Fly.io Carbon Worker"]
-    Fly -->|"下载原片"| R2Source
-    Fly -->|"claim / renew / result"| Rosales
-    Fly -->|"上传分档 MPD 与单文件媒体"| R2Dash["R2 DASH 桶 (dash/)"]
-    Rosales -->|"合并主 MPD 与签名"| CDN["腾讯云 CDN (Type D)"]
-    CDN -->|"回源读取"| R2Dash
+    Browser["前端投稿"] -->|"分片直传原片"| Source["对象存储 原片桶 (source/)"]
+    Rosales["KIRAKIRA-Rosales"] -->|"按档位调度"| GPU["GPU 集群（Carbon 压制服务）"]
+    GPU -->|"下载原片"| Source
+    GPU -->|"claim / renew / result"| Rosales
+    GPU -->|"上传分档 MPD 与单文件媒体"| Dash["对象存储 DASH 桶 (dash/)"]
+    Rosales -->|"合并主 MPD 与签名"| CDN["CDN"]
+    CDN -->|"回源读取"| Dash
 ```
 
-Carbon 从 R2 下载原片，按 `540p`、`720p`、`1080p` 档位压制单文件 AV1 DASH 视频（`540p` 附带 Opus 音轨）并上传回 R2，完成后主动退出。
+Carbon 从原片桶下载视频，按 `540p`、`720p`、`1080p` 档位压制单文件 AV1 DASH 视频（`540p` 附带 Opus 音轨）并上传回 DASH 桶。默认支持 NVIDIA GPU 硬件编码（`av1_nvenc`）与 CPU 编码（`libsvtav1`）。
 
-* 默认会连续领取任务并复用同源原片缓存，队列为空时退出。
-* 由 Rosales 按档位拉起临时 Machine 时，通过 `CARBON_MAX_JOBS=1` 让实例跑完单任务后退出并由 Fly 自动销毁。
+* 连续领取模式下会复用同源原片缓存，队列为空时退出。
+* 由调度器按档位拉起 GPU 节点时，可通过 `CARBON_MAX_JOBS=1` 让进程跑完单任务后退出。
 
 ## 开发
 
-运行本地开发或测试需要 **Go 1.27+**，以及在 `PATH` 中可用的 `ffprobe` 和支持 `libsvtav1`、`libopus` 的 `ffmpeg`。
+运行本地开发或测试需要 **Go 1.27+**，以及在 `PATH` 中可用的 `ffprobe` 和支持 `libsvtav1`、`libopus` 的 `ffmpeg`（使用 GPU 硬件编码还需支持 `av1_nvenc` 与 NVIDIA 驱动）。
 
 ### 安装
 
@@ -89,13 +87,13 @@ go test ./... -timeout 30m
 
 #### 手动联调
 
-可用内置的模拟 Job API 配合本地队列文件（`jobs.json`）单独调试 Worker：
+可用内置的模拟 Job API 配合本地队列文件（`jobs.json`）单独调试压制服务：
 
 ```powershell
 # 终端 1：启动模拟 Job API（故障注入参数可选）
 go run ./cmd/mock-job-api -port 8081 -lease-seconds 90 jobs.json
 
-# 终端 2：配置好环境变量后启动 Worker
+# 终端 2：配置好环境变量后启动 Carbon
 go run ./cmd/carbon
 ```
 
@@ -103,37 +101,37 @@ go run ./cmd/carbon
 
 ### 构建容器镜像
 
-[`Dockerfile`](Dockerfile) 会编译静态二进制并打包进包含 FFmpeg 8.1.2 的运行镜像，同时在构建阶段运行编码冒烟检查（`carbon-smoke`）：
+使用 [`Dockerfile`](Dockerfile) 构建标准 CPU 镜像（内置 FFmpeg 8.1.2 与冒烟检查 `carbon-smoke`）：
 
 ```bash
 docker build --pull -t kirakira-carbon:local .
 docker run --rm -e CARBON_SMOKE_DIR=/data/work kirakira-carbon:local carbon-smoke
 ```
 
-### 部署至 Fly.io
+使用 [`Dockerfile.gpu`](Dockerfile.gpu) 构建用于 GPU 集群的硬件编码镜像（默认启用 `av1_nvenc`、`CARBON_REQUIRE_NVENC=true` 与动态临时凭证模式）：
 
-[`fly.toml`](fly.toml) 默认配置为新加坡区域（`sin`）、8 共享 vCPU / 4 GB 内存及临时根文件系统，Worker 仅主动外连 Rosales 与 R2，无需暴露公网端口。
-
-```powershell
-flyctl auth login
-flyctl apps create kirakira-carbon
-
-flyctl secrets set --app kirakira-carbon `
-  "ROSALES_BASE_URL=$env:ROSALES_BASE_URL" `
-  "ROSALES_WORKER_TOKEN=$env:ROSALES_WORKER_TOKEN" `
-  "R2_ENDPOINT_URL=$env:R2_ENDPOINT_URL" `
-  "R2_SOURCE_BUCKET=$env:R2_SOURCE_BUCKET" `
-  "R2_DASH_BUCKET=$env:R2_DASH_BUCKET" `
-  "R2_SOURCE_ACCESS_KEY_ID=$env:R2_SOURCE_ACCESS_KEY_ID" `
-  "R2_SOURCE_SECRET_ACCESS_KEY=$env:R2_SOURCE_SECRET_ACCESS_KEY" `
-  "R2_PLAYBACK_ACCESS_KEY_ID=$env:R2_PLAYBACK_ACCESS_KEY_ID" `
-  "R2_PLAYBACK_SECRET_ACCESS_KEY=$env:R2_PLAYBACK_SECRET_ACCESS_KEY"
-
-flyctl deploy --app kirakira-carbon --build-only --push
+```bash
+docker build -f Dockerfile.gpu -t kirakira-carbon:gpu .
 ```
 
-> [!NOTE]
-> 推送镜像后，把输出的镜像引用填入 Rosales 的 `FLY_IMAGE_REF`，并在 Rosales 配置 `FLY_APP_NAME`、`FLY_API_TOKEN` 与 `FLY_REGION`。接口与 CDN 细节请参阅 [开发文档](docs/README.md)。
+### 发布镜像
+
+推送 `v*.*.*` 标签后，GitHub Actions（[`release-image.yml`](.github/workflows/release-image.yml)）会自动构建两个 `linux/amd64` 镜像并推送到 GHCR：
+
+| 镜像 | 标签 |
+| --- | --- |
+| CPU（`Dockerfile`） | `ghcr.io/kirakira-douga/kirakira-carbon:<版本>`、`:<主>.<次>`、`:latest` |
+| GPU 集群（`Dockerfile.gpu`） | `ghcr.io/kirakira-douga/kirakira-carbon:<版本>-gpu`、`:<主>.<次>-gpu`、`:gpu` |
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+预发布标签（如 `v1.0.0-rc.1`）只推送精确版本，不更新 `latest` / `gpu`。也可在 Actions 页面手动运行并指定已有标签重新发布。
+
+### GPU 集群运行说明
+
+GPU 节点启动时注入 `ROSALES_BASE_URL`、`ROSALES_WORKER_TOKEN`、`R2_ENDPOINT_URL`、`R2_SOURCE_BUCKET`、`R2_DASH_BUCKET` 与 `CARBON_TIER` 等配置，由 Rosales 按任务队列调度节点启停并按租约下发临时存储凭证。详细配置与接口规范请参阅 [开发文档](docs/README.md)。
 
 ## License
 

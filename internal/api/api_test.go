@@ -5,6 +5,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -166,5 +167,25 @@ func TestRenewAndResult(t *testing.T) {
 	}
 	if last := bodies[len(bodies)-1]; last["jobId"] != "job" || last["status"] != "skipped" {
 		t.Fatalf("result body %v", last)
+	}
+}
+
+func TestTemporaryCredentialsAreRedacted(t *testing.T) {
+	raw := []byte(`{"accessKeyId":"AK","secretAccessKey":"very-secret","sessionToken":"tok","expiresAt":1775000000000}`)
+	credentials, err := parseTemporaryCredentials(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{fmt.Sprint(credentials), fmt.Sprintf("%v %+v %#v", credentials, credentials, credentials),
+		fmt.Sprintf("%+v", LeaseCredentials{Source: credentials, Output: credentials})} {
+		if strings.Contains(text, "very-secret") || strings.Contains(text, "tok") {
+			t.Fatalf("credentials leaked: %s", text)
+		}
+	}
+	for _, bad := range []string{`{}`, `{"accessKeyId":"AK","secretAccessKey":"s","sessionToken":"t","expiresAt":"1"}`,
+		`{"accessKeyId":"A K","secretAccessKey":"s","sessionToken":"t","expiresAt":1}`} {
+		if _, err := parseTemporaryCredentials([]byte(bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
 	}
 }

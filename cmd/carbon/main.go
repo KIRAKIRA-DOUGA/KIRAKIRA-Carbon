@@ -10,8 +10,12 @@ import (
 
 	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/api"
 	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/config"
+	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/media"
 	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/worker"
 )
+
+// ExitEncoderUnavailable is returned when the required hardware encoder is missing or broken.
+const ExitEncoderUnavailable = 3
 
 func main() {
 	os.Exit(run())
@@ -49,6 +53,10 @@ func run() (code int) {
 			failure = worker.ErrorCode(err)
 		}
 		worker.Log("worker", "failed", nil, nil, worker.Field{Key: "code", Value: failure})
+		if errors.As(err, new(*media.EncoderUnavailable)) {
+			// A distinct exit code lets the scheduler treat this as a bad node instead of a bad job.
+			return ExitEncoderUnavailable
+		}
 		return 1
 	}
 	return 0

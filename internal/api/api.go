@@ -318,6 +318,71 @@ func (c *Client) Renew(job Job) (int64, error) {
 	return 0, &Error{Code: "invalid_renewal"}
 }
 
+// TemporaryCredentials is one short-lived R2 credential scoped by Rosales to the current lease.
+type TemporaryCredentials struct {
+	AccessKeyID     string
+	SecretAccessKey string
+	SessionToken    string
+	Expires         time.Time
+}
+
+// String keeps credentials out of logs and error messages.
+func (TemporaryCredentials) String() string { return "TemporaryCredentials{redacted}" }
+
+// GoString keeps credentials out of %#v output.
+func (c TemporaryCredentials) GoString() string { return c.String() }
+
+// LeaseCredentials holds the source read and DASH write credentials of one lease.
+type LeaseCredentials struct {
+	// Source may only read the job's sourceKey.
+	Source TemporaryCredentials
+	// Output may only write objects under the job's outputPrefix.
+	Output TemporaryCredentials
+}
+
+func parseTemporaryCredentials(raw json.RawMessage) (TemporaryCredentials, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return TemporaryCredentials{}, errors.New("credentials")
+	}
+	var credentials TemporaryCredentials
+	for name, target := range map[string]*string{
+		"accessKeyId": &credentials.AccessKeyID, "secretAccessKey": &credentials.SecretAccessKey,
+		"sessionToken": &credentials.SessionToken,
+	} {
+		value, err := stringField(fields, name)
+		if err != nil || value == "" || len(value) > 4096 || strings.ContainsFunc(value, func(r rune) bool { return r <= 32 || r >= 127 }) {
+			return TemporaryCredentials{}, errors.New(name)
+		}
+		*target = value
+	}
+	expires, err := strictInt(fields["expiresAt"], "expiresAt")
+	if err != nil {
+		return TemporaryCredentials{}, err
+	}
+	credentials.Expires = time.UnixMilli(expires)
+	return credentials, nil
+}
+
+// Credentials requests short-lived R2 credentials for the job's lease. It returns nil when the lease is gone.
+func (c *Client) Credentials(job Job) (*LeaseCredentials, error) {
+	status, fields, err := c.Post("credentials", job.LeaseFields())
+	if err != nil {
+		return nil, err
+	}
+	if status == 409 {
+		return nil, nil
+	}
+	if status == 200 {
+		source, errSource := parseTemporaryCredentials(fields["source"])
+		output, errOutput := parseTemporaryCredentials(fields["output"])
+		if errSource == nil && errOutput == nil {
+			return &LeaseCredentials{Source: source, Output: output}, nil
+		}
+	}
+	return nil, &Error{Code: "invalid_credentials"}
+}
+
 // Result reports a job result. It returns false when the lease is stale.
 func (c *Client) Result(job Job, result map[string]any) (bool, error) {
 	body := job.LeaseFields()

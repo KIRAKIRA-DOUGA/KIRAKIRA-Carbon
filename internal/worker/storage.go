@@ -5,6 +5,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -29,14 +30,32 @@ const downloadChunk = 256 * 1024
 
 // Storage downloads sources from the private bucket and uploads DASH output.
 type Storage struct {
+	settings     config.Settings
 	sourceBucket string
 	dashBucket   string
-	source       *s3.Client
-	playback     *s3.Client
-	timeout      time.Duration
+	// source and playback are nil when Rosales issues per-lease credentials.
+	source   *s3.Client
+	playback *s3.Client
+	timeout  time.Duration
+}
+
+// forLease returns a copy that authenticates with the lease's temporary credentials.
+// With static credentials (credentials nil) it returns s unchanged.
+func (s *Storage) forLease(credentials *api.LeaseCredentials) *Storage {
+	if credentials == nil {
+		return s
+	}
+	lease := *s
+	lease.source = newS3ClientWithToken(s.settings, credentials.Source.AccessKeyID, credentials.Source.SecretAccessKey, credentials.Source.SessionToken)
+	lease.playback = newS3ClientWithToken(s.settings, credentials.Output.AccessKeyID, credentials.Output.SecretAccessKey, credentials.Output.SessionToken)
+	return &lease
 }
 
 func newS3Client(settings config.Settings, keys config.R2Credentials) *s3.Client {
+	return newS3ClientWithToken(settings, keys.AccessKey, keys.SecretKey, "")
+}
+
+func newS3ClientWithToken(settings config.Settings, accessKey, secretKey, sessionToken string) *s3.Client {
 	dialer := &net.Dialer{Timeout: settings.HTTPTimeout}
 	transport := &http.Transport{
 		Proxy:                 nil,
@@ -51,7 +70,7 @@ func newS3Client(settings config.Settings, keys config.R2Credentials) *s3.Client
 	return s3.New(s3.Options{
 		Region:                     "auto",
 		BaseEndpoint:               aws.String(settings.R2Endpoint),
-		Credentials:                credentials.NewStaticCredentialsProvider(keys.AccessKey, keys.SecretKey, ""),
+		Credentials:                credentials.NewStaticCredentialsProvider(accessKey, secretKey, sessionToken),
 		UsePathStyle:               true,
 		HTTPClient:                 &http.Client{Transport: transport},
 		RetryMaxAttempts:           1,
@@ -62,13 +81,17 @@ func newS3Client(settings config.Settings, keys config.R2Credentials) *s3.Client
 
 // NewStorage builds separate clients for the read-only source and write-only DASH credentials.
 func NewStorage(settings config.Settings) *Storage {
-	return &Storage{
+	storage := &Storage{
+		settings:     settings,
 		sourceBucket: settings.R2SourceBucket,
 		dashBucket:   settings.R2DashBucket,
-		source:       newS3Client(settings, settings.Source),
-		playback:     newS3Client(settings, settings.Playback),
 		timeout:      settings.HTTPTimeout,
 	}
+	if !settings.RosalesCredentials {
+		storage.source = newS3Client(settings, settings.Source)
+		storage.playback = newS3Client(settings, settings.Playback)
+	}
+	return storage
 }
 
 func storageFailure(err error, downloading bool) error {
@@ -88,10 +111,11 @@ func storageFailure(err error, downloading bool) error {
 	if downloading && (code == "NoSuchKey" || code == "NotFound" || code == "404" || (code == "" && status == 404)) {
 		return failure("source_not_found", false)
 	}
+	detail := fmt.Sprintf("HTTP %d %s", status, code)
 	if status == 408 || status == 429 || status >= 500 {
-		return failure("storage_unavailable", true)
+		return &JobFailure{Code: "storage_unavailable", Retryable: true, Detail: detail}
 	}
-	return failure("storage_access", true)
+	return &JobFailure{Code: "storage_access", Retryable: true, Detail: detail}
 }
 
 // idleTimer cancels a context when no progress is reported for the timeout.

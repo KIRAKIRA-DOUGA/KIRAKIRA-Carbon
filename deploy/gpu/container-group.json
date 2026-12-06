@@ -1,0 +1,34 @@
+{
+  "_comment": "Container group body for the GPU cluster API: POST <CARBON_CLUSTER_API_URL>/projects/<project>/containers with the API key header. One group per tier: replace 540p in name and CARBON_TIER. Create with autostart_policy=false; Rosales only calls /start and /stop. scripts/cluster.ps1 -Action create builds exactly this body and fills gpu_classes from GET <CARBON_CLUSTER_API_URL>/gpu-classes (RTX 40/50 only, av1_nvenc).",
+  "name": "kirakira-carbon-540p",
+  "display_name": "kirakira-carbon-540p",
+  "replicas": 1,
+  "restart_policy": "always",
+  "autostart_policy": false,
+  "container": {
+    "image": "ghcr.io/kirakira-douga/kirakira-carbon:gpu",
+    "priority": "batch",
+    "resources": {
+      "cpu": 4,
+      "memory": 8192,
+      "storage_amount": 53687091200,
+      "gpu_classes": ["<uuid of RTX 4060 (8 GB)>", "<uuid of RTX 5060 (8 GB)>", "<other RTX 40/50 class uuids>"]
+    },
+    "environment_variables": {
+      "ROSALES_BASE_URL": "https://rosales.example.org",
+      "ROSALES_WORKER_TOKEN": "<VIDEO_WORKER_SECRET of Rosales>",
+      "R2_ENDPOINT_URL": "https://<ACCOUNT_ID>.r2.cloudflarestorage.com",
+      "R2_SOURCE_BUCKET": "kirakira-video-source",
+      "R2_DASH_BUCKET": "kirakira-video-dash",
+      "CARBON_R2_CREDENTIALS": "rosales",
+      "CARBON_VIDEO_ENCODER": "av1_nvenc",
+      "CARBON_NVENC_PROFILE": "balanced",
+      "CARBON_REQUIRE_NVENC": "true",
+      "CARBON_TIER": "540p",
+      "CARBON_MAX_JOBS": "1",
+      "CARBON_RENEW_SECONDS": "20",
+      "CARBON_HTTP_TIMEOUT_SECONDS": "30",
+      "CARBON_NODE_REJECT_URL": "http://169.254.169.254/v1/reallocate"
+    }
+  }
+}

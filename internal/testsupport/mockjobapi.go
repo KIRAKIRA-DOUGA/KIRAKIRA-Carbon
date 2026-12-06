@@ -67,7 +67,12 @@ type QueueOptions struct {
 	LeaseSeconds            float64
 	FailResultsBeforeCommit int
 	FailResultsAfterCommit  int
+	// Issuer, when set, serves the credentials action for a live lease.
+	Issuer CredentialIssuer
 }
+
+// CredentialIssuer returns the credentials response body for a live lease.
+type CredentialIssuer func(lease map[string]any) map[string]any
 
 // JobQueue is an in-memory Rosales Job API. All methods are goroutine-safe.
 type JobQueue struct {
@@ -88,6 +93,7 @@ type JobQueue struct {
 
 	failBefore int
 	failAfter  int
+	issuer     CredentialIssuer
 
 	dispatchMu sync.Mutex
 	override   DispatchFunc
@@ -112,6 +118,7 @@ func NewJobQueue(jobs []map[string]any, token string, opts QueueOptions) (*JobQu
 		done:        map[string]bool{},
 		failBefore:  opts.FailResultsBeforeCommit,
 		failAfter:   opts.FailResultsAfterCommit,
+		issuer:      opts.Issuer,
 	}
 	if q.leaseMs < 1 {
 		return nil, errors.New("lease duration must be positive")
@@ -363,6 +370,13 @@ func (q *JobQueue) Dispatch(action string, rawBody any, tier *string) (int, any)
 		q.recordLocked(Event{Kind: action + "_rejected", JobID: jobID, LeaseID: leaseID})
 		return 409, errorBody("stale_lease")
 	}
+	if action == "credentials" {
+		if !hasExactKeys(body, "jobId", "leaseId") || q.issuer == nil {
+			return 400, errorBody("invalid_request")
+		}
+		q.recordLocked(Event{Kind: "credentials_issued", JobID: jobID, LeaseID: leaseID})
+		return 200, q.issuer(maps.Clone(lease))
+	}
 	if action == "renew" {
 		if !hasExactKeys(body, "jobId", "leaseId") {
 			return 400, errorBody("invalid_request")
@@ -565,9 +579,10 @@ func DecodeJSON(data []byte) (any, error) {
 // Handler returns the HTTP handler serving Route/{claim,renew,result}.
 func (q *JobQueue) Handler() http.Handler {
 	actions := map[string]string{
-		Route + "/claim":  "claim",
-		Route + "/renew":  "renew",
-		Route + "/result": "result",
+		Route + "/claim":       "claim",
+		Route + "/renew":       "renew",
+		Route + "/result":      "result",
+		Route + "/credentials": "credentials",
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

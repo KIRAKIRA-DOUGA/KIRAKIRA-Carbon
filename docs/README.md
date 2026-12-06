@@ -2,20 +2,20 @@
 
 ## 一、前言
 
-KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下文简称 “Rosales”）使用的按需视频转码 Worker，运行在 Fly.io 临时 Machine 上。
+KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下文简称 “Rosales”）使用的按需视频压制服务，运行在 GPU 集群（NVIDIA GPU 节点）或标准容器节点上。
 
 各组件职责划分如下：
 
-* **Carbon**：从私有 Cloudflare R2 原片桶下载原片，按任务档位（`540p` / `720p` / `1080p`）压制单文件 DASH 产物并上传至 R2 DASH 桶，同时向 Rosales 续租与回报结果。
-* **Rosales**：负责分片上传签名、任务队列持久化、按需创建 Fly Machine、合并主 MPD、投稿审核与腾讯云 CDN 播放签名。
-* **图片与封面**：继续由腾讯云 COS 与 Cloudflare Images 负责，Carbon 不参与图片处理。
+* **Carbon**：从私有原片桶下载原片，按任务档位（`540p` / `720p` / `1080p`）压制单文件 DASH 产物并上传至 DASH 桶，同时向 Rosales 续租、申请临时存储凭证与回报结果。
+* **Rosales**：负责分片上传签名、任务队列持久化、按需调度 GPU 压制节点、签发临时存储凭证、合并主 MPD、投稿审核与播放签名。
+* **图片与封面**：继续由原有图片/对象存储服务负责，Carbon 不参与图片处理。
 
 ### 目录结构
 
 ```
 ◌
 ├ cmd
-│  ├ carbon            - Worker 入口与信号处理
+│  ├ carbon            - 压制服务入口与信号处理
 │  ├ carbon-smoke      - Docker 构建期编码器冒烟检查
 │  └ mock-job-api      - 本地命令行模拟 Job API
 ├ docs
@@ -24,12 +24,13 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 │  ├ api               - Rosales 任务接口客户端与响应校验
 │  ├ config            - 环境变量解析与安全校验
 │  ├ media             - FFmpeg / FFprobe 压制与单文件 DASH 校验
-│  ├ worker            - R2 传输、租约续租、原片缓存、磁盘预算与主循环
+│  ├ worker            - 存储传输、租约续租、原片缓存、磁盘预算与主循环
 │  ├ testsupport       - 内存版 Job API 与 S3 模拟服务
 │  └ acceptance        - 端到端本地验收测试
+├ scripts              - GPU 节点入口脚本、NVENC 自检与运维辅助脚本
 ├ .env.example         - 环境变量模板
-├ Dockerfile           - 容器构建配置
-├ fly.toml             - Fly.io 临时 Machine 规格配置
+├ Dockerfile           - 标准 CPU 镜像构建配置
+├ Dockerfile.gpu       - GPU 集群硬件编码镜像构建配置
 └ go.mod / go.sum      - Go 模块与依赖锁定
 ```
 
@@ -38,7 +39,7 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 ### 1. 环境要求
 
 * **Go 1.27+**
-* `PATH` 中可用的 `ffprobe` 与支持 `libsvtav1`、`libopus` 的 `ffmpeg`（生产镜像固定使用 FFmpeg 8.1.2）
+* `PATH` 中可用的 `ffprobe` 与支持 `libsvtav1`、`libopus` 的 `ffmpeg`（GPU 集群另需支持 `av1_nvenc` 与兼容的 NVIDIA 驱动）
 
 ### 2. 环境变量
 
@@ -49,12 +50,17 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `ROSALES_BASE_URL` | 必填 | Rosales 任务接口根地址 |
-| `ROSALES_WORKER_TOKEN` | 必填 | Worker Bearer 鉴权密钥 |
-| `R2_ENDPOINT_URL` | 必填 | R2 S3 API 端点 |
+| `ROSALES_WORKER_TOKEN` | 必填 | 服务间 Bearer 鉴权密钥 |
+| `R2_ENDPOINT_URL` | 必填 | S3 / R2 API 端点 |
 | `R2_SOURCE_BUCKET` | 必填 | 私有原片桶名称（不可与 DASH 桶相同） |
 | `R2_DASH_BUCKET` | 必填 | DASH 产物桶名称 |
-| `R2_SOURCE_ACCESS_KEY_ID` / `R2_SOURCE_SECRET_ACCESS_KEY` | 必填 | 原片桶只读凭证 |
-| `R2_PLAYBACK_ACCESS_KEY_ID` / `R2_PLAYBACK_SECRET_ACCESS_KEY` | 必填 | DASH 桶写入凭证 |
+| `CARBON_R2_CREDENTIALS` | `static` | `static` 使用下方长期密钥；`rosales` 每个租约向 Rosales 申请短期凭证，此时下方四个长期密钥必须留空 |
+| `R2_SOURCE_ACCESS_KEY_ID` / `R2_SOURCE_SECRET_ACCESS_KEY` | `static` 必填 | 原片桶只读凭证 |
+| `R2_PLAYBACK_ACCESS_KEY_ID` / `R2_PLAYBACK_SECRET_ACCESS_KEY` | `static` 必填 | DASH 桶写入凭证 |
+| `CARBON_VIDEO_ENCODER` | `libsvtav1` | 视频编码器：`libsvtav1`（CPU）或 `av1_nvenc`（NVIDIA RTX 40 / 50 系硬件 AV1） |
+| `CARBON_NVENC_PROFILE` | `balanced` | `av1_nvenc` 参数档：`fast` / `balanced` / `quality` |
+| `CARBON_REQUIRE_NVENC` | `false` | `true` 时只允许 `av1_nvenc`，启动后实测 2 秒硬件编码，失败以退出码 `3` 退出，不回退 CPU |
+| `CARBON_NODE_REJECT_URL` | 空 | 可选，NVENC 自检失败时入口脚本请求的节点本地元数据地址，让集群把实例迁移到其他节点 |
 | `CARBON_WORK_DIR` | `/data/work` | 临时工作目录，启动时加锁隔离 |
 | `CARBON_MAX_SOURCE_BYTES` | `8589934592`（8 GiB） | 原片大小上限 |
 | `CARBON_MAX_OUTPUT_BYTES` | `8589934592`（8 GiB） | 单档产物总大小上限 |
@@ -64,7 +70,7 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 | `CARBON_MAX_JOBS` | 空（不限） | 单进程最多领取的任务数，空或 `0` 表示不限 |
 | `CARBON_TIER` | 空（不限） | 限定只领取指定档位（`540p` / `720p` / `1080p`） |
 | `CARBON_RENEW_SECONDS` | `20` | 租约续租间隔（秒） |
-| `CARBON_HTTP_TIMEOUT_SECONDS` | `10` | Rosales 与 R2 单次请求超时（秒） |
+| `CARBON_HTTP_TIMEOUT_SECONDS` | `10` | Rosales 与存储单次请求超时（秒） |
 | `CARBON_ALLOW_LOCAL_HTTP` | `false` | 是否允许访问 `127.0.0.1` / `::1` 的 HTTP 服务 |
 
 ### 3. 本地测试与调试
@@ -75,7 +81,7 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 go test ./... -timeout 30m
 ```
 
-如需手动联调，先启动模拟 Job API（`jobs.json` 中的 `outputPrefix` 须以 `dash/` 开头、以 `/<leaseId>/` 结尾），再运行 Worker：
+如需手动联调，先启动模拟 Job API（`jobs.json` 中的 `outputPrefix` 须以 `dash/` 开头、以 `/<leaseId>/` 结尾），再运行服务：
 
 ```powershell
 # 终端 1
@@ -93,7 +99,8 @@ go run ./cmd/carbon
 
 ### 1. 编码与分档规则
 
-* **编码格式**：视频统一用 `libsvtav1`（`yuv420p10le`，6 秒关键帧与 DASH 分片）；仅基础档 `540p` 在源片有音轨时压制 `libopus`（48 kHz）。
+* **编码格式**：视频统一输出 AV1（10 bit 4:2:0，6 秒关键帧与 DASH 分片）。GPU 集群使用 `av1_nvenc`（`p010le`，强制关键帧为 IDR），CPU 环境使用 `libsvtav1`（`yuv420p10le`）；两者生成的 MPD 均为 `av01`，下游合并与播放链路一致。仅基础档 `540p` 在源片有音轨时压制 `libopus`（48 kHz）。
+* **NVENC 参数**：集中定义在 [`internal/media/encoder.go`](../internal/media/encoder.go)。使用 `av1_nvenc -tune hq -rc vbr -b:v 0`，沿用下表的峰值码率与帧率上限，VBV 设为 2 倍峰值码率并开启 spatial AQ 与 32 帧 lookahead。基准 CQ 为 `1080p` 30 / `720p` 32 / `540p` 33，档位偏移分别为 `fast`（`p4`，+2）、`balanced`（`p5`，0）、`quality`（`p6`，−2）。
 * **尺寸计算**：先用有效 SAR（`N:D`，缺失或无效按 `1:1`）算出显示宽度，取显示短边：
   * 源短边 ≥ 档位目标：缩放到档位目标（最高 `1080`）。
   * 源短边 < 档位目标：`540p` 直接保留源尺寸；`720p` / `1080p` 仅当 `源短边 ≥ 下一档目标 × 1.15` 时保留源尺寸，否则回报 `skipped`。
@@ -134,7 +141,7 @@ go run ./cmd/carbon
 
 ### 3. 单机缓存与租约管理
 
-* 每台实例串行处理任务，并在工作目录缓存当前原片（下载时以 `If-Match` 校验 `ETag` 与文件大小）。
+* 每个节点实例串行处理任务，并在工作目录缓存当前原片（下载时以 `If-Match` 校验 `ETag` 与文件大小）。
 * 领取下一任务时携带当前缓存的 `sourceKey`，若队列中有同源档位任务则直接命中缓存（日志记录 `download/cache_hit`），切换原片或退出时自动清理。
 * 压制与上传全程按 `CARBON_RENEW_SECONDS` 定期续租；收到 `SIGTERM` 或租约失效时立即终止 FFmpeg 并清理临时目录。
 
@@ -146,7 +153,7 @@ go run ./cmd/carbon
 
 请求体为 `{}`；本地有缓存原片时发送 `{"sourceKey": "source/..."}`。若配置了 `CARBON_TIER`，会附加请求头 `X-Carbon-Tier`。
 
-* **`204`**：无可用任务，Worker 正常退出（退出码 `0`）。
+* **`204`**：无可用任务，正常退出（退出码 `0`）。
 * **`200`**：返回任务与租约信息：
 
 ```json
@@ -174,7 +181,7 @@ go run ./cmd/carbon
 请求体为 `{ "jobId": "job-01", "leaseId": "lease-01" }`。
 
 * **`200`**：返回 `{ "leaseUntil": 1775000060000 }`，刷新本地租约截止时间。
-* **`409`**：租约过期、被接管或任务已结束，Worker 立即中止任务并清理。
+* **`409`**：租约过期、被接管或任务已结束，立即中止任务并清理。
 
 ### 3. `POST /video/asset/carbon/jobs/result`
 
@@ -222,45 +229,64 @@ go run ./cmd/carbon
 | `true` | `storage_unavailable`、`storage_access`、`disk_space`、`local_io`、`invalid_output` |
 | `false` | `source_too_large`、`source_duration_limit`、`source_mismatch`、`source_not_found`、`invalid_video`、`job_timeout`、`output_too_large` |
 
+### 4. `POST /video/asset/carbon/jobs/credentials`（`CARBON_R2_CREDENTIALS=rosales`）
+
+请求体为 `{ "jobId": "job-01", "leaseId": "lease-01" }`，在下载原片前与上传产物前各请求一次。
+
+* **`200`**：返回两组作用域受限的短期凭证（有效期 1 小时）：`source` 仅允许读取当前 `sourceKey`，`output` 仅允许写入当前 `outputPrefix`。每组含 `accessKeyId`、`secretAccessKey`、`sessionToken`、`expiresAt`（Unix 毫秒）。
+* **`409`**：租约已失效，中止当前任务。
+* 凭证不会写入日志；过期或越权返回 `403` 时，回报可重试的 `storage_access`。
+
 ### 错误与重试约定
 
 * `claim` 失败直接以非零退出码退出，等待下一轮调度。
 * `result` 遇 `408`、`429`、`5xx` 或网络错误时，指数退避重放同一载荷最多 5 次；Rosales 需对同一租约的重复回报返回 `204`，对过期租约返回 `409`。
 * 遇 `400`、`401`、`403`、`404` 或重定向时立即退出。
 
-## 五、R2 与腾讯云 CDN 集成
+## 五、对象存储与 CDN 集成
 
 ### 1. 双桶隔离
 
 | 桶 | 路径前缀 | 访问方式 |
 | --- | --- | --- |
-| 原片桶（私有） | `source/<assetId>/<uploadId>/input` | 关闭公网访问与 `r2.dev`；前端通过预签名分片直传，Carbon 使用只读凭证校验 `If-Match` 下载 |
-| DASH 桶 | `dash/<assetId>/<uploadId>/<tier>/<leaseId>/...` | Carbon 使用写入凭证上传；绑定 HTTPS 自定义域名供腾讯云 CDN 回源，开启 `Range` 与播放 CORS |
+| 原片桶（私有） | `source/<assetId>/<uploadId>/input` | 关闭公网访问；前端通过预签名分片直传，Carbon 使用只读凭证校验 `If-Match` 下载 |
+| DASH 桶 | `dash/<assetId>/<uploadId>/<tier>/<leaseId>/...` | Carbon 使用写入凭证上传；绑定 HTTPS 自定义域名供 CDN 回源，开启 `Range` 与播放 CORS |
 
-### 2. 主 MPD 合并与 CDN 鉴权
+### 2. 主 MPD 合并与鉴权
 
 1. 基础档（新投稿 `540p`，历史素材 `480p`）就绪后，Rosales 以其为基础按档位从高到低合并已就绪档位，生成版本化主 MPD（`dash/<assetId>/<uploadId>/manifest-<revision>.mpd`）。
 2. 合并时将各档 `BaseURL` 改写为相对主 MPD 的路径（`<tier>/<leaseId>/media-<tier>-*.mp4`），原样保留字节范围。
-3. 播放接口 `/video/asset/:assetId/manifest` 只需为每个媒体文件 `BaseURL` 生成腾讯云 CDN **Type D** 签名 URL（`?sign=md5(key + encodedPath + t)&t=<十进制签发秒>`），CDN 控制台有效时长须与 Rosales 的 `VIDEO_CDN_TTL_SECONDS`（默认 `3600`）一致。
-4. 腾讯云 CDN 回源 DASH 桶时保留 `Range` 头并附加自定义请求头 `x-auth-origin`，源站通过 Cloudflare WAF 拦截未携带该请求头的直连请求。
+3. 播放接口 `/video/asset/:assetId/manifest` 为每个媒体文件 `BaseURL` 生成 CDN **Type D** 签名 URL（`?sign=md5(key + encodedPath + t)&t=<十进制签发秒>`），CDN 控制台有效时长须与 Rosales 的 `VIDEO_CDN_TTL_SECONDS`（默认 `3600`）一致。
+4. CDN 回源 DASH 桶时保留 `Range` 头并附加自定义请求头 `x-auth-origin`，源站拦截未携带该请求头的直连请求。
 
 具体实现参阅 Rosales 仓库：[VideoAssetService.ts](https://github.com/KIRAKIRA-DOUGA/KIRAKIRA-Rosales/blob/develop/src/service/VideoAssetService.ts) 与 [TencentCdnPlaybackService.ts](https://github.com/KIRAKIRA-DOUGA/KIRAKIRA-Rosales/blob/develop/src/service/TencentCdnPlaybackService.ts)。
 
-## 六、构建与 Fly.io 部署
+## 六、GPU 集群部署与运行
 
-### 调度机制
+### 运行模型
 
-* Rosales 配置 `FLY_APP_NAME`、`FLY_API_TOKEN`、`FLY_IMAGE_REF`（及可选 `FLY_REGION`，默认 `sin`）后，每 15 秒扫描待处理或过期的任务。
-* 按档位创建临时 Machine（`shared-cpu-8x`、4 GB 内存），每档最多 1 台，总并发上限由 `FLY_MAX_MACHINES` 控制（1–3，默认 3）。
-* Rosales 注入 `CARBON_TIER` 与 `CARBON_MAX_JOBS=1`，Worker 处理完一个任务即以退出码 `0` 结束，由 Fly 自动销毁（`auto_destroy = true`）；不使用持久 Volume，避免闲置存储费用。
+* GPU 集群按档位运行压制容器（推荐设置 `CARBON_TIER`、`CARBON_MAX_JOBS=1`、`CARBON_VIDEO_ENCODER=av1_nvenc`、`CARBON_REQUIRE_NVENC=true` 与 `CARBON_R2_CREDENTIALS=rosales`）。
+* 容器镜像使用支持运行时加载宿主机 NVIDIA 驱动的 glibc FFmpeg 8.1 构建（见 [`Dockerfile.gpu`](../Dockerfile.gpu)），以非 root 用户 `10001` 运行，工作目录为 `/data/work`。
+* **硬件编码自检**：入口脚本 [`scripts/carbon-entrypoint.sh`](../scripts/carbon-entrypoint.sh) 与 [`scripts/check-nvenc.sh`](../scripts/check-nvenc.sh) 会先检查 `nvidia-smi` 与 2 秒真实 `av1_nvenc` 编码，Carbon 在领取任务前也会再次探测；不可用时直接以退出码 `3` 退出，绝不静默回退 CPU，便于集群调度器替换异常 GPU 节点。
+* **按需启停与抢占**：Rosales 根据任务队列按档位启停 GPU 节点；队列为空（`claim` 返回 `204`）时进程正常退出并由调度器回收节点。节点被抢占或收到 `SIGTERM` 时，Carbon 立即中止 FFmpeg 并清理临时目录，不提交半成品；租约到期后由 Rosales 重新入队。
 
-### 上线核对
+### 构建与上线核对
 
-1. 按 [README](../README.md#部署至-flyio) 注入 Fly Secrets、构建并推送镜像，将镜像地址填入 Rosales 的 `FLY_IMAGE_REF`。
-2. 核对私有原片桶不可公网访问，分片直传暴露 `ETag`。
-3. 核对单任务模式与连续模式运行正常，异常失租或 `SIGTERM` 时临时目录能正确清理。
-4. 核对 `540p` 提前就绪可播、高档完成主 MPD 版本递增，以及前端按 `min(width, height) + "P"` 显示画质标签。
-5. 核对腾讯云 CDN Type D 签名与 `Range`（`206`）正常，伪造签名及无 `x-auth-origin` 直连源站返回 `403`。
+```bash
+# 标准 CPU 镜像
+docker build -t <registry>/kirakira-carbon:latest .
+
+# GPU 集群硬件编码镜像
+docker build -f Dockerfile.gpu -t <registry>/kirakira-carbon:gpu .
+```
+
+上线前建议核对以下链路：
+
+1. 私有原片桶不可公网直连，分片直传暴露 `ETag`；使用 `CARBON_R2_CREDENTIALS=rosales` 时节点不持有长期存储密钥。
+2. GPU 节点启动自检通过且实际压制走 `av1_nvenc`；异常节点返回退出码 `3` 而不回退 CPU。
+3. 收到 `SIGTERM` 或租约失效时临时目录能立即清理，旧租约提交被 `409` 拒绝。
+4. `540p` 提前就绪可播、高档完成后主 MPD 版本递增，前端按 `min(width, height) + "P"` 显示画质标签。
+5. CDN Type D 签名与 `Range`（`206`）响应正常，伪造签名与无 `x-auth-origin` 直连源站返回 `403`。
 
 ## 七、开源与安全
 

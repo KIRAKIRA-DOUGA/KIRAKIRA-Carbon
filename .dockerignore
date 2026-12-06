@@ -1,10 +1,14 @@
 **
 !Dockerfile
+!Dockerfile.gpu
 !go.mod
 !go.sum
 !LICENSE
 !cmd/
 !internal/
+!scripts/check-nvenc.sh
+!scripts/carbon-entrypoint.sh
+!ffmpeg.tar.xz
 internal/acceptance/
 internal/testsupport/
 cmd/mock-job-api/

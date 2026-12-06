@@ -1,0 +1,61 @@
+# NVIDIA GPU cluster image. Same Carbon binary as Dockerfile; only FFmpeg differs:
+# mwader/static-ffmpeg is a musl static build that cannot dlopen the host's NVIDIA libraries,
+# so this image uses BtbN's glibc build of FFmpeg 8.1, which loads libcuda / libnvidia-encode
+# at runtime (av1_nvenc) and still ships libsvtav1 and libopus.
+# The NVIDIA driver and its encode library are injected by the GPU node, not baked in.
+ARG FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-05-12-43/ffmpeg-n8.1.4-3-gdda796fddf-linux64-gpl-8.1.tar.xz
+ARG FFMPEG_SHA256=5446e62ad55b2c371daac107e4f0a9cdcd39226926e646283612d39b92c78f54
+
+FROM debian:bookworm-slim AS ffmpeg
+ARG FFMPEG_URL
+ARG FFMPEG_SHA256
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+# A pre-downloaded archive in the build context (ffmpeg.tar.xz) is used when present; otherwise it is
+# downloaded. Either way the pinned SHA-256 must match.
+RUN --mount=type=bind,source=.,target=/context set -eu; cd /tmp \
+    && if [ -f /context/ffmpeg.tar.xz ]; then cp /context/ffmpeg.tar.xz ffmpeg.tar.xz; \
+       else curl -fsSL --retry 3 -o ffmpeg.tar.xz "$FFMPEG_URL"; fi \
+    && echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | sha256sum -c - \
+    && tar -xJf ffmpeg.tar.xz --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' \
+    && mv ffmpeg ffprobe /usr/local/bin/
+
+FROM golang:1.27.4-bookworm AS build
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=$GOPROXY
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/carbon ./cmd/carbon \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/carbon-smoke ./cmd/carbon-smoke
+
+FROM debian:bookworm-slim
+# compute,video,utility makes the NVIDIA runtime mount libcuda, libnvidia-encode and nvidia-smi.
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility \
+    CARBON_VIDEO_ENCODER=av1_nvenc \
+    CARBON_NVENC_PROFILE=balanced \
+    CARBON_REQUIRE_NVENC=true \
+    CARBON_R2_CREDENTIALS=rosales \
+    CARBON_MAX_JOBS=1
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 carbon \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin carbon \
+    && install -d -o 10001 -g 10001 -m 0700 /data/work
+WORKDIR /app
+
+COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
+COPY --from=build /out/carbon /out/carbon-smoke /usr/local/bin/
+COPY --chmod=0755 scripts/check-nvenc.sh scripts/carbon-entrypoint.sh /usr/local/bin/
+COPY LICENSE ./
+USER 10001:10001
+# No GPU at build time: verify the binary and the CPU AV1 path; NVENC is probed at container start.
+RUN CARBON_SMOKE_DIR=/data/work carbon-smoke \
+    && ffmpeg -hide_banner -encoders | grep -q ' av1_nvenc '
+
+ENTRYPOINT ["/usr/local/bin/carbon-entrypoint.sh"]

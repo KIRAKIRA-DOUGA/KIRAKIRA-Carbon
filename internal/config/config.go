@@ -48,6 +48,47 @@ type Settings struct {
 	MaxJobs int
 	// Tier is empty when any tier may be claimed.
 	Tier string
+	// Video selects the AV1 encoder and NVENC profile.
+	Video media.VideoEncoding
+	// RequireNVENC refuses to start unless av1_nvenc is configured and passes a real encode probe.
+	RequireNVENC bool
+	// RosalesCredentials makes Carbon use short-lived R2 credentials issued by Rosales per lease
+	// instead of the long-lived R2_SOURCE_* / R2_PLAYBACK_* keys.
+	RosalesCredentials bool
+}
+
+// R2 credential modes for CARBON_R2_CREDENTIALS.
+const (
+	CredentialsStatic  = "static"
+	CredentialsRosales = "rosales"
+)
+
+func boolean(name string) (bool, error) {
+	switch strings.TrimSpace(os.Getenv(name)) {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, &Error{name}
+}
+
+func videoEncoding() (media.VideoEncoding, error) {
+	encoder := strings.TrimSpace(os.Getenv("CARBON_VIDEO_ENCODER"))
+	if encoder == "" {
+		encoder = media.EncoderSVTAV1
+	}
+	if !media.IsVideoEncoder(encoder) {
+		return media.VideoEncoding{}, &Error{"CARBON_VIDEO_ENCODER"}
+	}
+	profile := strings.TrimSpace(os.Getenv("CARBON_NVENC_PROFILE"))
+	if profile == "" {
+		profile = media.DefaultNVENCProfile
+	}
+	if _, ok := media.NVENCProfiles[profile]; !ok {
+		return media.VideoEncoding{}, &Error{"CARBON_NVENC_PROFILE"}
+	}
+	return media.VideoEncoding{Encoder: encoder, NVENCProfile: profile}, nil
 }
 
 // Required returns a non-empty environment variable without control characters.
@@ -189,11 +230,35 @@ func FromEnv() (Settings, error) {
 	if s.R2Endpoint, err = Endpoint("R2_ENDPOINT_URL", localHTTP, false); err != nil {
 		return s, err
 	}
-	if s.Source, err = credentials("SOURCE"); err != nil {
+	switch mode := strings.TrimSpace(os.Getenv("CARBON_R2_CREDENTIALS")); mode {
+	case "", CredentialsStatic:
+		if s.Source, err = credentials("SOURCE"); err != nil {
+			return s, err
+		}
+		if s.Playback, err = credentials("PLAYBACK"); err != nil {
+			return s, err
+		}
+	case CredentialsRosales:
+		// Long-lived R2 keys stay with Rosales; refuse a node that was given them anyway.
+		for _, name := range []string{"R2_SOURCE_ACCESS_KEY_ID", "R2_SOURCE_SECRET_ACCESS_KEY",
+			"R2_PLAYBACK_ACCESS_KEY_ID", "R2_PLAYBACK_SECRET_ACCESS_KEY"} {
+			if os.Getenv(name) != "" {
+				return s, &Error{name + " must be empty when CARBON_R2_CREDENTIALS=rosales"}
+			}
+		}
+		s.RosalesCredentials = true
+	default:
+		return s, &Error{"CARBON_R2_CREDENTIALS"}
+	}
+	if s.Video, err = videoEncoding(); err != nil {
 		return s, err
 	}
-	if s.Playback, err = credentials("PLAYBACK"); err != nil {
+	if s.RequireNVENC, err = boolean("CARBON_REQUIRE_NVENC"); err != nil {
 		return s, err
+	}
+	if s.RequireNVENC && s.Video.Encoder != media.EncoderNVENCAV1 {
+		// Never fall back to the slow CPU encoder on a billed GPU node.
+		return s, &Error{"CARBON_VIDEO_ENCODER must be av1_nvenc when CARBON_REQUIRE_NVENC=true"}
 	}
 	workDir := os.Getenv("CARBON_WORK_DIR")
 	if workDir == "" {

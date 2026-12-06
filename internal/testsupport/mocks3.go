@@ -53,8 +53,57 @@ type S3Fixture struct {
 	sources   map[string][]byte
 	outputs   map[string]Output
 	failGets  int
+	failPuts  int
 	downloads []Download
 	uploads   []string
+	grants    map[string]Grant
+}
+
+// Grant is one temporary credential accepted by the fixture, keyed by session token.
+type Grant struct {
+	AccessKey string
+	Bucket    string
+	// Object, when set, is the only key the grant may read.
+	Object string
+	// Prefix, when set, is the key prefix the grant may write.
+	Prefix  string
+	Expires time.Time
+}
+
+// AddGrant registers a temporary credential identified by sessionToken.
+func (s *S3Fixture) AddGrant(sessionToken string, grant Grant) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.grants == nil {
+		s.grants = map[string]Grant{}
+	}
+	s.grants[sessionToken] = grant
+}
+
+// SetFailPutCount makes the next n PUTs fail with 403 AccessDenied (an expired presigned or temporary credential).
+func (s *S3Fixture) SetFailPutCount(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failPuts = n
+}
+
+// allowed reports whether r may access bucket/key. Static keys keep their original prefix rules;
+// session tokens must match a live grant for the exact object or prefix.
+func (s *S3Fixture) allowed(r *http.Request, bucket, key, staticKey string, write bool) bool {
+	token := r.Header.Get("X-Amz-Security-Token")
+	if token == "" {
+		return authenticated(r, staticKey)
+	}
+	s.mu.Lock()
+	grant, ok := s.grants[token]
+	s.mu.Unlock()
+	if !ok || !authenticated(r, grant.AccessKey) || grant.Bucket != bucket || !time.Now().Before(grant.Expires) {
+		return false
+	}
+	if write {
+		return grant.Prefix != "" && strings.HasPrefix(key, grant.Prefix)
+	}
+	return grant.Object != "" && key == grant.Object
 }
 
 // NewS3Fixture returns an empty fixture with AllowGet set.
@@ -174,7 +223,7 @@ func s3Error(w http.ResponseWriter, r *http.Request, status int, code string) {
 
 func (s *S3Fixture) readSource(w http.ResponseWriter, r *http.Request) {
 	bucket, key := coordinates(r)
-	if bucket != SourceBucket || !strings.HasPrefix(key, "source/") || !authenticated(r, SourceID) {
+	if bucket != SourceBucket || !strings.HasPrefix(key, "source/") || !s.allowed(r, bucket, key, SourceID, false) {
 		s3Error(w, r, 403, "AccessDenied")
 		return
 	}
@@ -223,11 +272,17 @@ func (s *S3Fixture) writeOutput(w http.ResponseWriter, r *http.Request) {
 		s3Error(w, r, 400, "IncompleteBody")
 		return
 	}
-	if bucket != DashBucket || !strings.HasPrefix(key, "dash/") || !authenticated(r, PlaybackID) {
+	if bucket != DashBucket || !strings.HasPrefix(key, "dash/") || !s.allowed(r, bucket, key, PlaybackID, true) {
 		s3Error(w, r, 403, "AccessDenied")
 		return
 	}
 	s.mu.Lock()
+	if s.failPuts > 0 {
+		s.failPuts--
+		s.mu.Unlock()
+		s3Error(w, r, 403, "AccessDenied")
+		return
+	}
 	s.uploads = append(s.uploads, key)
 	s.outputs[key] = Output{Data: data, ContentType: r.Header.Get("Content-Type")}
 	close(s.changed)

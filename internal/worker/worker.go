@@ -228,6 +228,8 @@ type Worker struct {
 	client    *api.Client
 	storage   *Storage
 	cachedJob *api.Job
+	// encoderFailed stops the loop after the hardware encoder broke mid-job.
+	encoderFailed bool
 }
 
 // New creates a worker that stops when stop is closed.
@@ -270,8 +272,46 @@ func mapEncodeError(err error, disk *DiskBudget) error {
 		return failure("invalid_output", true)
 	case errors.As(err, &durationLimit):
 		return failure("source_duration_limit", false)
+	case errors.As(err, new(*media.EncoderUnavailable)):
+		// The node, not the source, is broken: let another node retry the job.
+		return failure("encoder_unavailable", true)
 	}
 	return err
+}
+
+// leaseCredentials asks Rosales for short-lived R2 credentials of the current lease.
+// Temporary API failures are retried briefly and then reported as a retryable storage failure.
+func (w *Worker) leaseCredentials(job api.Job, check func() error) (*api.LeaseCredentials, error) {
+	if !w.settings.RosalesCredentials {
+		return nil, nil
+	}
+	for attempt := 0; ; attempt++ {
+		if err := check(); err != nil {
+			return nil, err
+		}
+		start := time.Now()
+		credentials, err := w.client.Credentials(job)
+		if err == nil {
+			if credentials == nil {
+				return nil, LeaseLost{}
+			}
+			Log("credentials", "issued", &job, &start)
+			return credentials, nil
+		}
+		var apiErr *api.Error
+		if !errors.As(err, &apiErr) || !apiErr.Temporary {
+			return nil, err
+		}
+		if attempt == 2 {
+			return nil, failure("storage_unavailable", true)
+		}
+		Log("credentials", "retry", &job, &start, Field{"code", apiErr.Code}, Field{"attempt", attempt + 1})
+		select {
+		case <-w.stop:
+			return nil, Stopping{}
+		case <-time.After(time.Duration(500*(1<<attempt)) * time.Millisecond):
+		}
+	}
 }
 
 func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot string) (map[string]any, error) {
@@ -318,9 +358,13 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 			return nil, err
 		}
 		err := stage("download", job, func() error {
+			credentials, err := w.leaseCredentials(job, check)
+			if err != nil {
+				return err
+			}
 			partial := source + ".part"
 			defer os.Remove(partial)
-			if err := w.storage.Download(job, partial, check); err != nil {
+			if err := w.storage.forLease(credentials).Download(job, partial, check); err != nil {
 				return err
 			}
 			if err := os.Rename(partial, source); err != nil {
@@ -339,9 +383,12 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 	err = stage("encode", job, func() error {
 		var encodeErr error
 		outcome, encodeErr = media.EncodeTier(source, output, job.Tier, media.EncodeOptions{
-			Check: check, MaxDurationSeconds: settings.MaxSourceSeconds,
+			Check: check, MaxDurationSeconds: settings.MaxSourceSeconds, Video: settings.Video,
 		})
 		if encodeErr != nil {
+			if errors.As(encodeErr, new(*media.EncoderUnavailable)) {
+				w.encoderFailed = true
+			}
 			return mapEncodeError(encodeErr, disk)
 		}
 		if err := check(); err != nil {
@@ -363,8 +410,13 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 	names = append(names, "manifest-"+job.Tier+".mpd")
 	var keys []string
 	err = stage("upload", job, func() error {
+		// Fetch fresh credentials after encoding so their TTL only has to cover the upload.
+		credentials, err := w.leaseCredentials(job, check)
+		if err != nil {
+			return err
+		}
 		var uploadErr error
-		keys, uploadErr = w.storage.Upload(job, output, names, check)
+		keys, uploadErr = w.storage.forLease(credentials).Upload(job, output, names, check)
 		return uploadErr
 	})
 	if err != nil {
@@ -484,6 +536,15 @@ func (w *Worker) Run() error {
 	}
 	defer os.RemoveAll(cacheRoot)
 	w.cachedJob = nil
+	if w.settings.Video.Encoder == media.EncoderNVENCAV1 || w.settings.RequireNVENC {
+		// Probe before claiming so a node without a working NVENC never takes a lease.
+		start := time.Now()
+		if err := media.ProbeEncoder(w.settings.Video, cacheRoot, 60*time.Second); err != nil {
+			Log("startup", "failed", nil, &start, Field{"code", ErrorCode(err)}, Field{"encoder", w.settings.Video.Encoder}, Field{"reason", err.Error()})
+			return err
+		}
+		Log("startup", "encoder_ready", nil, &start, Field{"encoder", w.settings.Video.Encoder}, Field{"profile", w.settings.Video.NVENCProfile})
+	}
 	Log("worker", "started", nil, nil)
 	handled := 0
 	for !stopped(w.stop) {
@@ -509,6 +570,9 @@ func (w *Worker) Run() error {
 			Log("claim", "claimed", job, &started)
 			if err := w.handle(*job, time.Now(), cacheRoot); err != nil {
 				return err
+			}
+			if w.encoderFailed {
+				return &media.EncoderUnavailable{}
 			}
 		}
 	}
