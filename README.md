@@ -1,112 +1,123 @@
 # KIRAKIRA-Carbon
 
-KIRAKIRA-Carbon，一个按需运行的视频转码 Worker（配合 KIRAKIRA-Rosales 与 Fly.io）。
+KIRAKIRA-Carbon，一个按需运行的视频转码 Worker（配合 [KIRAKIRA-Rosales](https://github.com/KIRAKIRA-DOUGA/KIRAKIRA-Rosales) 与 Fly.io）。
 
-[![Python](https://img.shields.io/badge/-Python%203.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Go](https://img.shields.io/badge/-Go%201.27-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
 [![FFmpeg](https://img.shields.io/badge/-FFmpeg%208.1-007808?style=flat-square&logo=ffmpeg&logoColor=white)](https://ffmpeg.org/)
 [![Docker](https://img.shields.io/badge/-Docker-2496ED?style=flat-square&logo=docker&logoColor=white)](https://www.docker.com/)
 [![Fly.io](https://img.shields.io/badge/-Fly.io-7B3FE4?style=flat-square&logo=fly.io&logoColor=white)](https://fly.io/)
 [![Cloudflare R2](https://img.shields.io/badge/-Cloudflare%20R2-F6821F?style=flat-square&logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/r2/)
 [![License](https://img.shields.io/badge/LICENSE-AGPL--3.0-green?style=flat-square)](LICENSE)
 
+## 贡献
+
+想要参与贡献？请参阅 [开发文档](docs/README.md)。
+
+遇到问题？你可以在 [此处](https://github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/issues) 查找可能的解决方案，或创建一个议题。
+
 ## 工作流程
 
 ```mermaid
 flowchart LR
     Browser["前端投稿"] -->|"分片直传原片"| R2Source["R2 原片桶 (source/)"]
-    Rosales["KIRAKIRA-Rosales"] -->|"创建临时 Machine"| Fly["Fly.io Carbon Worker"]
-    Fly -->|"If-Match 下载原片"| R2Source
+    Rosales["KIRAKIRA-Rosales"] -->|"按档位拉起临时 Machine"| Fly["Fly.io Carbon Worker"]
+    Fly -->|"下载原片"| R2Source
     Fly -->|"claim / renew / result"| Rosales
-    Fly -->|"上传分档 MPD 与分片"| R2Dash["R2 DASH 桶 (dash/)"]
+    Fly -->|"上传分档 MPD 与单文件媒体"| R2Dash["R2 DASH 桶 (dash/)"]
     Rosales -->|"合并主 MPD 与签名"| CDN["腾讯云 CDN (Type D)"]
-    CDN -->|"x-auth-origin 回源"| R2Dash
+    CDN -->|"回源读取"| R2Dash
 ```
 
-Carbon 按 `540p`、`720p`、`1080p` 档位处理视频，以校正 SAR 后的显示短边选择输出尺寸。短于档位目标时，符合条件的源保留原生分辨率并对齐短边。基础档 `540p` 在源片有音轨时输出音频。
+Carbon 从 R2 下载原片，按 `540p`、`720p`、`1080p` 档位压制单文件 AV1 DASH 视频（`540p` 附带 Opus 音轨）并上传回 R2，完成后主动退出。
 
-Carbon 默认连续领取任务并复用同源原片缓存，队列清空后自动退出。Rosales 可为每档任务启动一台 Machine 并注入 `CARBON_MAX_JOBS=1`，使 Carbon 处理一个任务后正常退出。Fly 销毁退出的临时 Machine，Rosales 负责投稿审核、主 MPD 合成与播放签名。
+* 默认会连续领取任务并复用同源原片缓存，队列为空时退出。
+* 由 Rosales 按档位拉起临时 Machine 时，通过 `CARBON_MAX_JOBS=1` 让实例跑完单任务后退出并由 Fly 自动销毁。
 
-## 文档
+## 开发
 
-详细集成规范、接口字段、错误码及 CDN 配置，请参阅 [开发与集成文档](docs/README.md)。  
-全部环境变量说明，请参阅 [环境变量模板](.env.example)。
+运行本地开发或测试需要 **Go 1.27+**，以及在 `PATH` 中可用的 `ffprobe` 和支持 `libsvtav1`、`libopus` 的 `ffmpeg`。
 
-## 开发与本地验收
+### 安装
 
-### 1. 环境准备
-
-需要 **Python 3.11 或更新版本**，以及在 `PATH` 中可用的 `ffprobe` 与包含 `libsvtav1`、`libopus` 的 `ffmpeg`。容器使用 Python 3.12。
-
-```sh
-python -m venv .venv
-```
-
-在项目根目录安装依赖：
-
-* **Windows PowerShell**
-  ```powershell
-  .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-  ```
-* **Linux / macOS**
-  ```bash
-  ./.venv/bin/python -m pip install -r requirements.txt
-  ```
-
-### 2. 设置环境变量
-
-> [!IMPORTANT]
-> 生产环境必须使用 HTTPS；仅本地验收可将 `CARBON_ALLOW_LOCAL_HTTP` 设为 `true`（只允许 `127.0.0.1` 或 `::1`）。
-> 全部环境变量及默认值请参阅 [`.env.example`](.env.example)。
-
-### 3. 运行本地验收
-
-```powershell
-# Windows PowerShell
-.\.venv\Scripts\python.exe -m unittest -v tests.test_acceptance
-```
+克隆本存储库，在项目根目录拉取依赖并构建：
 
 ```bash
-# Linux / macOS
-./.venv/bin/python -m unittest -v tests.test_acceptance
+git clone https://github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon.git
+cd KIRAKIRA-Carbon
+go mod download
+go build -o carbon ./cmd/carbon
 ```
 
-验收套件会自动启动环回 Job API 与 S3 模拟服务，使用真实 FFmpeg 验证 `540p` / `720p` / `1080p` 分档、原生分辨率保留、横竖屏缩放、SAR 校正与 6 秒 DASH 分片。套件还覆盖单任务退出、原片缓存复用、租约续租与失效中断、重试幂等、异常重启与临时目录清理。
+> [!TIP]
+> 若无法访问 `proxy.golang.org`，可临时设置 `GOPROXY=https://goproxy.cn,direct`。
 
-如需单独联调，可手动启动内置模拟 Job API（`jobs.json` 中的 `outputPrefix` 以 `dash/` 开头、以 `/<tier>/` 结尾）：
+### 设置环境变量
+
+> [!IMPORTANT]
+> 下方示例未包含全部环境变量。生产环境必须使用 HTTPS，仅本地联调时可将 `CARBON_ALLOW_LOCAL_HTTP` 设为 `true`（仅放行 `127.0.0.1` / `::1`）。
+> 全部环境变量及默认值请参阅 [`.env.example`](.env.example)。
+
+如果你使用的是 `Windows` 操作系统（PowerShell）：
+
+```powershell
+$env:ROSALES_BASE_URL="http://127.0.0.1:8081"
+$env:ROSALES_WORKER_TOKEN="carbon-local-test-token"
+$env:CARBON_ALLOW_LOCAL_HTTP="true"
+$env:CARBON_WORK_DIR="$PWD\.carbon-work"
+...
+```
+
+如果你使用的是 `Linux` 操作系统：
+
+```bash
+export ROSALES_BASE_URL="http://127.0.0.1:8081"
+export ROSALES_WORKER_TOKEN="carbon-local-test-token"
+export CARBON_ALLOW_LOCAL_HTTP="true"
+export CARBON_WORK_DIR="$PWD/.carbon-work"
+...
+```
+
+### 运行测试与本地联调
+
+#### 运行全量验收测试
+
+测试会自动启动模拟 Job API 与 S3 服务，并调用本机 FFmpeg 完成端到端校验：
+
+```bash
+go test ./... -timeout 30m
+```
+
+#### 手动联调
+
+可用内置的模拟 Job API 配合本地队列文件（`jobs.json`）单独调试 Worker：
 
 ```powershell
 # 终端 1：启动模拟 Job API（故障注入参数可选）
-python -m tests.mock_job_api jobs.json --port 8081 --lease-seconds 90 --fail-results-before-commit 1 --fail-results-after-commit 1
+go run ./cmd/mock-job-api -port 8081 -lease-seconds 90 jobs.json
 
-# 终端 2：指向本机服务并启动 worker
-$env:ROSALES_BASE_URL = 'http://127.0.0.1:8081'
-$env:ROSALES_WORKER_TOKEN = 'carbon-local-test-token'
-$env:CARBON_ALLOW_LOCAL_HTTP = 'true'
-$env:CARBON_WORK_DIR = "$PWD\.carbon-work"
-python -m src
+# 终端 2：配置好环境变量后启动 Worker
+go run ./cmd/carbon
 ```
 
-## 构建与部署
+## 构建 / 自托管
 
-### 构建镜像
+### 构建容器镜像
 
-[`Dockerfile`](Dockerfile) 基于 `python:3.12.12-slim-bookworm` 与 `ffmpeg 8.1.2`，以非特权用户 `10001:10001` 运行，并在构建阶段自动执行编码器冒烟检查（`src.image_smoke`）。
+[`Dockerfile`](Dockerfile) 会编译静态二进制并打包进包含 FFmpeg 8.1.2 的运行镜像，同时在构建阶段运行编码冒烟检查（`carbon-smoke`）：
 
-```powershell
+```bash
 docker build --pull -t kirakira-carbon:local .
-docker run --rm -e CARBON_SMOKE_DIR=/data/work kirakira-carbon:local python -m src.image_smoke
-docker run --rm --mount "type=bind,source=$($PWD.Path)\tests,target=/app/tests,readonly" kirakira-carbon:local python -m unittest -v tests.test_acceptance
+docker run --rm -e CARBON_SMOKE_DIR=/data/work kirakira-carbon:local carbon-smoke
 ```
 
 ### 部署至 Fly.io
 
-[`fly.toml`](fly.toml) 配置了新加坡区域（`sin`）、临时 `rootfs`（`persist_rootfs = "never"`）及 `restart.policy = "never"`。Rosales 通过 Fly Machines API 按档位创建临时实例，每台使用 8 个共享 vCPU 和 4 GB 内存，最多同时运行 3 台。Worker 仅主动外连 Rosales 与 R2，无需暴露公网端口。
+[`fly.toml`](fly.toml) 默认配置为新加坡区域（`sin`）、8 共享 vCPU / 4 GB 内存及临时根文件系统，Worker 仅主动外连 Rosales 与 R2，无需暴露公网端口。
 
 ```powershell
 flyctl auth login
 flyctl apps create kirakira-carbon
 
-# 建议通过环境变量注入 Secrets，避免本地文件编码问题
 flyctl secrets set --app kirakira-carbon `
   "ROSALES_BASE_URL=$env:ROSALES_BASE_URL" `
   "ROSALES_WORKER_TOKEN=$env:ROSALES_WORKER_TOKEN" `
@@ -122,7 +133,7 @@ flyctl deploy --app kirakira-carbon --build-only --push
 ```
 
 > [!NOTE]
-> 推送镜像后，将输出的镜像引用填入 Rosales 的 `FLY_IMAGE_REF`，并确保在 Rosales 中配置 `FLY_APP_NAME`、`FLY_API_TOKEN` 与 `FLY_REGION`。更多调度、R2 与腾讯云 CDN 配置请参阅 [开发与集成文档](docs/README.md)。
+> 推送镜像后，把输出的镜像引用填入 Rosales 的 `FLY_IMAGE_REF`，并在 Rosales 配置 `FLY_APP_NAME`、`FLY_API_TOKEN` 与 `FLY_REGION`。接口与 CDN 细节请参阅 [开发文档](docs/README.md)。
 
 ## License
 

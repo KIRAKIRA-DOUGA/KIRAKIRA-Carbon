@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Package config parses Carbon's environment variables.
+package config
+
+import (
+	"math"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/media"
+)
+
+// Error names the invalid setting.
+type Error struct{ Name string }
+
+func (e *Error) Error() string { return e.Name }
+
+// R2Credentials is one R2 access key pair.
+type R2Credentials struct {
+	AccessKey string
+	SecretKey string
+}
+
+// Settings is the validated worker configuration.
+type Settings struct {
+	RosalesURL       string
+	Token            string
+	R2Endpoint       string
+	R2SourceBucket   string
+	R2DashBucket     string
+	Source           R2Credentials
+	Playback         R2Credentials
+	WorkDir          string
+	MaxSourceBytes   int64
+	MaxOutputBytes   int64
+	MinFreeBytes     int64
+	MaxSourceSeconds float64
+	MaxJobDuration   time.Duration
+	RenewInterval    time.Duration
+	HTTPTimeout      time.Duration
+	// MaxJobs is 0 when unlimited.
+	MaxJobs int
+	// Tier is empty when any tier may be claimed.
+	Tier string
+}
+
+// Required returns a non-empty environment variable without control characters.
+func Required(name string) (string, error) {
+	value := os.Getenv(name)
+	if value == "" || strings.ContainsFunc(value, func(r rune) bool { return r < 32 || r == 127 }) {
+		return "", &Error{name}
+	}
+	return value, nil
+}
+
+// Seconds parses a positive finite number of seconds.
+func Seconds(name string, fallback float64) (float64, error) {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return fallback, nil
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsInf(value, 0) || math.IsNaN(value) || value <= 0 {
+		return 0, &Error{name}
+	}
+	return value, nil
+}
+
+func duration(name string, fallback float64) (time.Duration, error) {
+	value, err := Seconds(name, fallback)
+	if err != nil {
+		return 0, err
+	}
+	if value > math.MaxInt64/float64(time.Second) {
+		return time.Duration(math.MaxInt64), nil
+	}
+	// Keep sub-nanosecond limits positive so tiny test limits still expire at once.
+	return max(time.Duration(value*float64(time.Second)), 1), nil
+}
+
+// ByteCount parses a positive integer byte count.
+func ByteCount(name string, fallback int64) (int64, error) {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return fallback, nil
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || value <= 0 {
+		if err != nil && strings.Contains(err.Error(), "out of range") && !strings.HasPrefix(strings.TrimSpace(raw), "-") {
+			// Larger than any disk: saturate instead of rejecting.
+			return math.MaxInt64, nil
+		}
+		return 0, &Error{name}
+	}
+	return value, nil
+}
+
+// JobLimit parses CARBON_MAX_JOBS-style limits. Empty or 0 means unlimited (0).
+func JobLimit(name string) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 0 {
+		return 0, &Error{name}
+	}
+	return value, nil
+}
+
+// WorkerTier parses CARBON_TIER. Empty means any tier.
+func WorkerTier() (string, error) {
+	tier := os.Getenv("CARBON_TIER")
+	if tier != "" && !media.IsTier(tier) {
+		return "", &Error{"CARBON_TIER"}
+	}
+	return tier, nil
+}
+
+// Endpoint validates an HTTPS base URL (or loopback HTTP when localHTTP is set).
+func Endpoint(name string, localHTTP, allowPath bool) (string, error) {
+	value, err := Required(name)
+	if err != nil {
+		return "", err
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Opaque != "" {
+		return "", &Error{name}
+	}
+	host := parsed.Hostname()
+	if port := parsed.Port(); port != "" {
+		number, err := strconv.Atoi(port)
+		if err != nil || number <= 0 || number > 65535 {
+			return "", &Error{name}
+		}
+	}
+	if host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		strings.ContainsAny(value, "?#") || (!allowPath && parsed.Path != "" && parsed.Path != "/") {
+		return "", &Error{name}
+	}
+	loopback := false
+	if ip := net.ParseIP(host); ip != nil {
+		loopback = ip.Equal(net.IPv4(127, 0, 0, 1)) || ip.Equal(net.IPv6loopback)
+	}
+	if parsed.Scheme != "https" && !(localHTTP && parsed.Scheme == "http" && loopback) {
+		return "", &Error{name}
+	}
+	return strings.TrimRight(value, "/"), nil
+}
+
+func credentials(role string) (R2Credentials, error) {
+	access, err := Required("R2_" + role + "_ACCESS_KEY_ID")
+	if err != nil {
+		return R2Credentials{}, err
+	}
+	secret, err := Required("R2_" + role + "_SECRET_ACCESS_KEY")
+	if err != nil {
+		return R2Credentials{}, err
+	}
+	return R2Credentials{access, secret}, nil
+}
+
+// FromEnv loads and validates all settings.
+func FromEnv() (Settings, error) {
+	var s Settings
+	var err error
+	localHTTP := os.Getenv("CARBON_ALLOW_LOCAL_HTTP") == "true"
+	if s.R2SourceBucket, err = Required("R2_SOURCE_BUCKET"); err != nil {
+		return s, err
+	}
+	if s.R2DashBucket, err = Required("R2_DASH_BUCKET"); err != nil {
+		return s, err
+	}
+	if s.R2SourceBucket == s.R2DashBucket {
+		return s, &Error{"R2_SOURCE_BUCKET and R2_DASH_BUCKET must differ"}
+	}
+	if s.RosalesURL, err = Endpoint("ROSALES_BASE_URL", localHTTP, true); err != nil {
+		return s, err
+	}
+	if s.Token, err = Required("ROSALES_WORKER_TOKEN"); err != nil {
+		return s, err
+	}
+	if s.R2Endpoint, err = Endpoint("R2_ENDPOINT_URL", localHTTP, false); err != nil {
+		return s, err
+	}
+	if s.Source, err = credentials("SOURCE"); err != nil {
+		return s, err
+	}
+	if s.Playback, err = credentials("PLAYBACK"); err != nil {
+		return s, err
+	}
+	workDir := os.Getenv("CARBON_WORK_DIR")
+	if workDir == "" {
+		workDir = "/data/work"
+	}
+	if s.WorkDir, err = filepath.Abs(workDir); err != nil {
+		return s, &Error{"CARBON_WORK_DIR"}
+	}
+	if s.MaxSourceBytes, err = ByteCount("CARBON_MAX_SOURCE_BYTES", 8<<30); err != nil {
+		return s, err
+	}
+	if s.MaxOutputBytes, err = ByteCount("CARBON_MAX_OUTPUT_BYTES", 8<<30); err != nil {
+		return s, err
+	}
+	if s.MinFreeBytes, err = ByteCount("CARBON_MIN_FREE_BYTES", 2<<30); err != nil {
+		return s, err
+	}
+	if s.MaxSourceSeconds, err = Seconds("CARBON_MAX_SOURCE_SECONDS", 10800); err != nil {
+		return s, err
+	}
+	if s.MaxJobDuration, err = duration("CARBON_MAX_JOB_SECONDS", 21600); err != nil {
+		return s, err
+	}
+	if s.RenewInterval, err = duration("CARBON_RENEW_SECONDS", 20); err != nil {
+		return s, err
+	}
+	if s.HTTPTimeout, err = duration("CARBON_HTTP_TIMEOUT_SECONDS", 10); err != nil {
+		return s, err
+	}
+	if s.MaxJobs, err = JobLimit("CARBON_MAX_JOBS"); err != nil {
+		return s, err
+	}
+	if s.Tier, err = WorkerTier(); err != nil {
+		return s, err
+	}
+	return s, nil
+}

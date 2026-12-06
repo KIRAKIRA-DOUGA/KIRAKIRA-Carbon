@@ -1,7 +1,11 @@
 **
 !Dockerfile
-!requirements.txt
+!go.mod
+!go.sum
 !LICENSE
-!src/
-src/**
-!src/*.py
+!cmd/
+!internal/
+internal/acceptance/
+internal/testsupport/
+cmd/mock-job-api/
+**/*_test.go

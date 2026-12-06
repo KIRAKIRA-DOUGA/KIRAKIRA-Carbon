@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package media
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Outcome is the result of EncodeTier.
+type Outcome struct {
+	// Skipped is true when the source is too small for the tier.
+	Skipped bool
+	// Duration is the measured source duration in seconds.
+	Duration float64
+	// Files are the media file names referenced by the tier manifest.
+	Files []string
+}
+
+// EncodeOptions bounds an encode.
+type EncodeOptions struct {
+	Check              Check
+	Timeout            time.Duration
+	MaxDurationSeconds float64
+}
+
+func ratString(value *big.Rat) string {
+	if value.IsInt() {
+		return value.Num().String()
+	}
+	return value.Num().String() + "/" + value.Denom().String()
+}
+
+func streamInt(value string) (int, error) {
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, err
+	}
+	return parsed, nil
+}
+
+// EncodeTier encodes source into output as one single-file DASH tier.
+func EncodeTier(source, output, tier string, options EncodeOptions) (Outcome, error) {
+	profile, ok := Profile(tier)
+	if !ok {
+		return Outcome{}, fmt.Errorf("unsupported tier")
+	}
+	check := options.Check
+	if check == nil {
+		check = NoCheck
+	}
+	var deadline time.Time
+	if options.Timeout > 0 {
+		deadline = time.Now().Add(options.Timeout)
+	}
+	checkProcessing := func() error {
+		if err := check(); err != nil {
+			return err
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return &ProcessingTimeout{"media processing exceeded its time limit"}
+		}
+		return nil
+	}
+
+	if err := checkProcessing(); err != nil {
+		return Outcome{}, err
+	}
+	video, audio, duration, err := InspectSource(source, checkProcessing)
+	if err != nil {
+		return Outcome{}, err
+	}
+	if options.MaxDurationSeconds > 0 && duration > options.MaxDurationSeconds {
+		return Outcome{}, &VideoDurationLimit{"source exceeds duration limit"}
+	}
+	invalidDimensions := invalidVideo("invalid source dimensions or frame rate")
+	width, errWidth := streamInt(video.Width.String())
+	height, errHeight := streamInt(video.Height.String())
+	sourceFPS, fpsOK := ParseFrameRate(video.AvgFrameRate)
+	if errWidth != nil || errHeight != nil || !fpsOK {
+		return Outcome{}, invalidDimensions
+	}
+	short := DisplayShortEdge(width, height, video.SampleAspectRatio)
+	if sourceFPS.Sign() <= 0 || short <= 0 {
+		return Outcome{}, invalidDimensions
+	}
+	outShort, planned, err := PlanOutput(tier, short)
+	if err != nil {
+		return Outcome{}, err
+	}
+	if !planned {
+		return Outcome{Skipped: true}, nil
+	}
+
+	fps := sourceFPS
+	if limit := big.NewRat(int64(profile.MaxFPS), 1); fps.Cmp(limit) > 0 {
+		fps = limit
+	}
+	maxrate := ScaledMaxrate(profile, outShort, fps)
+	fpsFloat, _ := fps.Float64()
+	displayWidth := "iw*sar"
+	landscape := fmt.Sprintf("gte(%s,ih)", displayWidth)
+	scale := `setsar=sar=if(gt(sar\,0)\,sar\,1):max=65535,` +
+		fmt.Sprintf("scale='if(%s,2*round(%d*%s/(2*ih)),%d)':", landscape, outShort, displayWidth, outShort) +
+		fmt.Sprintf("'if(%s,%d,2*round(%d*ih/(2*%s)))',", landscape, outShort, outShort, displayWidth) +
+		fmt.Sprintf("setsar=1,fps=%s,format=yuv420p10le", ratString(fps))
+	absoluteSource, err := filepath.Abs(source)
+	if err != nil {
+		return Outcome{}, err
+	}
+	gop := int(math.RoundToEven(fpsFloat * SegDuration))
+	args := append([]string{"ffmpeg", "-nostdin", "-v", "warning"}, Input...)
+	args = append(args,
+		"-i", absoluteSource,
+		"-map", fmt.Sprintf("0:%d", video.Index), "-filter:v:0", scale,
+		"-crf:v:0", strconv.Itoa(profile.CRF), "-maxrate:v:0", fmt.Sprintf("%dk", maxrate),
+		"-force_key_frames:v:0", fmt.Sprintf("expr:gte(t,n_forced*%d)", SegDuration),
+		"-c:v", "libsvtav1", "-preset", strconv.Itoa(profile.Preset),
+		"-svtav1-params", fmt.Sprintf("rc=0:mbr-overshoot-pct=50:tune=0:enable-qm=1:qm-min=8:max-qp=%d", profile.MaxQP),
+		"-g", strconv.Itoa(max(1, gop)),
+	)
+
+	sets := "id=0,streams=v"
+	hasAudio := tier == BaseTier && audio != nil
+	if hasAudio {
+		channels, kbps := SelectAudioEncoding(*audio)
+		args = append(args,
+			"-map", fmt.Sprintf("0:%d", audio.Index),
+			"-c:a", "libopus", "-b:a", fmt.Sprintf("%dk", kbps), "-vbr", "on",
+			"-ac", strconv.Itoa(channels), "-ar", "48000",
+		)
+		sets += " id=1,streams=a"
+	} else {
+		args = append(args, "-an")
+	}
+
+	if err := os.MkdirAll(output, 0o700); err != nil {
+		return Outcome{}, err
+	}
+	absoluteOutput, err := filepath.Abs(output)
+	if err != nil {
+		return Outcome{}, err
+	}
+	manifestPath := filepath.Join(absoluteOutput, "manifest-"+tier+".mpd")
+	// One fragmented MP4 per Representation; the MPD addresses segments by byte range.
+	args = append(args,
+		"-f", "dash", "-adaptation_sets", sets, "-seg_duration", strconv.Itoa(SegDuration),
+		"-use_template", "0", "-use_timeline", "0", "-dash_segment_type", "mp4",
+		"-single_file", "1", "-global_sidx", "1",
+		"-single_file_name", "media-"+tier+"-$RepresentationID$.mp4",
+		manifestPath,
+	)
+
+	code, _, diagnostics, err := runMedia(args, absoluteOutput, checkProcessing, false)
+	if err != nil {
+		return Outcome{}, err
+	}
+	// The wrapper can log an unsupported SVT option and continue encoding.
+	if bytes.Contains(diagnostics, []byte("Error parsing option")) {
+		return Outcome{}, invalidOutput("FFmpeg rejected an SVT-AV1 option")
+	}
+	if code < 0 {
+		return Outcome{}, invalidOutput("FFmpeg terminated unexpectedly")
+	}
+	if code != 0 {
+		return Outcome{}, invalidVideo("FFmpeg failed to encode the source")
+	}
+
+	files, err := validateOutput(manifestPath, absoluteOutput, tier, hasAudio, checkProcessing)
+	if err != nil {
+		return Outcome{}, err
+	}
+	return Outcome{Duration: duration, Files: files}, nil
+}
+
+func validateOutput(manifestPath, output, tier string, hasAudio bool, check Check) ([]string, error) {
+	missing := func(err error) error {
+		var invalid *InvalidOutput
+		if errors.As(err, &invalid) {
+			return err
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return invalidOutput("missing or invalid DASH output")
+		}
+		return err
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, missing(err)
+	}
+	normalized, err := NormalizeTierManifest(raw, tier)
+	if err != nil {
+		return nil, err
+	}
+	document, err := ParseManifest(normalized)
+	if err != nil {
+		return nil, err
+	}
+	representations, err := RepresentationFiles(document.Root())
+	if err != nil {
+		return nil, err
+	}
+	codecs := map[string]string{}
+	for _, item := range representations {
+		codecs[item.ID()] = item.Codec()
+	}
+	expected := 1
+	if hasAudio {
+		expected = 2
+	}
+	if len(representations) != expected || !strings.HasPrefix(codecs[tier], "av01") ||
+		(hasAudio && codecs["audio"] != "opus") {
+		return nil, invalidOutput("unexpected DASH representations")
+	}
+	var files []string
+	for _, item := range representations {
+		if err := check(); err != nil {
+			return nil, err
+		}
+		if err := VerifyMediaFile(filepath.Join(output, item.Filename), item); err != nil {
+			return nil, missing(err)
+		}
+		files = append(files, item.Filename)
+	}
+	if err := os.WriteFile(manifestPath, normalized, 0o600); err != nil {
+		return nil, err
+	}
+	return files, nil
+}

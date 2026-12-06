@@ -1,0 +1,237 @@
+package testsupport
+
+import (
+	"crypto/md5"
+	"encoding/hex"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// S3 fixture constants shared with the worker's environment in tests.
+const (
+	SourceBucket = "carbon-source-test"
+	DashBucket   = "carbon-dash-test"
+	SourceID     = "carbon-test-source"
+	PlaybackID   = "carbon-test-playback"
+)
+
+// ETag returns the quoted hex MD5 of data, as S3 reports it.
+func ETag(data []byte) string {
+	sum := md5.Sum(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`
+}
+
+// Download records one GetObject: the key and the If-Match header (nil when
+// the request carried none).
+type Download struct {
+	Key     string
+	IfMatch *string
+}
+
+// Output is one stored PutObject body with its Content-Type.
+type Output struct {
+	Data        []byte
+	ContentType string
+}
+
+// S3Fixture is an in-memory S3 endpoint for Carbon's GetObject and PutObject
+// calls. All methods are goroutine-safe.
+type S3Fixture struct {
+	// AllowGet gates successful GET responses: while cleared, a GET blocks
+	// for up to 15 s and then fails with 503 SlowDown.
+	AllowGet *Gate
+
+	mu        sync.Mutex
+	changed   chan struct{}
+	sources   map[string][]byte
+	outputs   map[string]Output
+	failGets  int
+	downloads []Download
+	uploads   []string
+}
+
+// NewS3Fixture returns an empty fixture with AllowGet set.
+func NewS3Fixture() *S3Fixture {
+	return &S3Fixture{
+		AllowGet: NewGate(true),
+		changed:  make(chan struct{}),
+		sources:  map[string][]byte{},
+		outputs:  map[string]Output{},
+	}
+}
+
+// SetSource stores a source object.
+func (s *S3Fixture) SetSource(key string, data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sources[key] = slices.Clone(data)
+}
+
+// Source returns a stored source object.
+func (s *S3Fixture) Source(key string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, ok := s.sources[key]
+	return data, ok
+}
+
+// SourceKeys returns the sorted source keys.
+func (s *S3Fixture) SourceKeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Sorted(maps.Keys(s.sources))
+}
+
+// SetFailGetCount makes the next n GETs fail with 503 SlowDown.
+func (s *S3Fixture) SetFailGetCount(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failGets = n
+}
+
+// Downloads returns a copy of the recorded GETs in order.
+func (s *S3Fixture) Downloads() []Download {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.downloads)
+}
+
+// Uploads returns the uploaded keys in upload order.
+func (s *S3Fixture) Uploads() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.uploads)
+}
+
+// Output returns the stored body for an uploaded key.
+func (s *S3Fixture) Output(key string) (Output, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out, ok := s.outputs[key]
+	return out, ok
+}
+
+// WaitForDownloads blocks until at least count GETs were recorded or timeout
+// expires, and reports whether the count was reached.
+func (s *S3Fixture) WaitForDownloads(count int, timeout time.Duration) bool {
+	return waitUntil(&s.mu, &s.changed, func() bool { return len(s.downloads) >= count }, timeout)
+}
+
+// Handler returns the path-style S3 HTTP handler.
+func (s *S3Fixture) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			s.readSource(w, r)
+		case http.MethodPut:
+			s.writeOutput(w, r)
+		default:
+			http.Error(w, "Unsupported method", http.StatusNotImplemented)
+		}
+	})
+}
+
+func coordinates(r *http.Request) (bucket, key string) {
+	raw := r.URL.EscapedPath()
+	path, err := url.PathUnescape(raw)
+	if err != nil {
+		path = raw
+	}
+	path = strings.TrimLeft(path, "/")
+	bucket, key, _ = strings.Cut(path, "/")
+	return bucket, key
+}
+
+func authenticated(r *http.Request, accessKey string) bool {
+	return strings.Contains(r.Header.Get("Authorization"), "Credential="+accessKey+"/")
+}
+
+func respondS3(w http.ResponseWriter, r *http.Request, status int, content []byte, headers map[string]string) {
+	h := w.Header()
+	h.Set("Content-Length", strconv.Itoa(len(content)))
+	h.Set("Connection", "close")
+	for key, value := range headers {
+		h.Set(key, value)
+	}
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead && len(content) > 0 {
+		_, _ = w.Write(content)
+	}
+}
+
+func s3Error(w http.ResponseWriter, r *http.Request, status int, code string) {
+	respondS3(w, r, status, []byte("<Error><Code>"+code+"</Code></Error>"),
+		map[string]string{"Content-Type": "application/xml"})
+}
+
+func (s *S3Fixture) readSource(w http.ResponseWriter, r *http.Request) {
+	bucket, key := coordinates(r)
+	if bucket != SourceBucket || !strings.HasPrefix(key, "source/") || !authenticated(r, SourceID) {
+		s3Error(w, r, 403, "AccessDenied")
+		return
+	}
+	data, ok := s.Source(key)
+	if !ok {
+		s3Error(w, r, 404, "NoSuchKey")
+		return
+	}
+	objectETag := ETag(data)
+	var condition *string
+	if values := r.Header.Values("If-Match"); len(values) > 0 {
+		condition = &values[0]
+		if *condition != objectETag {
+			s3Error(w, r, 412, "PreconditionFailed")
+			return
+		}
+	}
+	if r.Method == http.MethodGet {
+		s.mu.Lock()
+		s.downloads = append(s.downloads, Download{Key: key, IfMatch: condition})
+		fail := s.failGets > 0
+		if fail {
+			s.failGets--
+		}
+		close(s.changed)
+		s.changed = make(chan struct{})
+		s.mu.Unlock()
+		if fail || !s.AllowGet.Wait(15*time.Second) {
+			s3Error(w, r, 503, "SlowDown")
+			return
+		}
+	}
+	respondS3(w, r, 200, data, map[string]string{
+		"ETag": objectETag, "Content-Type": "application/octet-stream",
+	})
+}
+
+func (s *S3Fixture) writeOutput(w http.ResponseWriter, r *http.Request) {
+	bucket, key := coordinates(r)
+	if r.Header.Get("Content-Length") == "" || r.ContentLength < 0 {
+		s3Error(w, r, 400, "MissingContentLength")
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, r.ContentLength))
+	if err != nil || int64(len(data)) != r.ContentLength {
+		s3Error(w, r, 400, "IncompleteBody")
+		return
+	}
+	if bucket != DashBucket || !strings.HasPrefix(key, "dash/") || !authenticated(r, PlaybackID) {
+		s3Error(w, r, 403, "AccessDenied")
+		return
+	}
+	s.mu.Lock()
+	s.uploads = append(s.uploads, key)
+	s.outputs[key] = Output{Data: data, ContentType: r.Header.Get("Content-Type")}
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.mu.Unlock()
+	respondS3(w, r, 200, nil, map[string]string{"ETag": ETag(data)})
+}

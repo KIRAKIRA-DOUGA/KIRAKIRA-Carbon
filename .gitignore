@@ -1,13 +1,14 @@
 .env
 .env.*
 !.env.example
-.venv/
-.carbon-dev-deps/
 .carbon-*/
-__pycache__/
-*.py[cod]
+/carbon
+/carbon.exe
+/carbon-smoke
+/carbon-smoke.exe
+*.test
+*.test.exe
 
 .wrangler
 .fly
 .DS_Store
-
