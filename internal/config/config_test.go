@@ -132,6 +132,19 @@ func TestEncoderAndCredentialSettings(t *testing.T) {
 			t.Fatal("CARBON_REQUIRE_NVENC accepted libsvtav1")
 		}
 	})
+	t.Run("download floor", func(t *testing.T) {
+		t.Setenv("CARBON_MIN_DOWNLOAD_BYTES_PER_SECOND", "2097152")
+		t.Setenv("CARBON_DOWNLOAD_GRACE_SECONDS", "45")
+		t.Setenv("CARBON_NODE_REJECT_URL", "http://169.254.169.254/v1/reallocate")
+		got, err := FromEnv()
+		if err != nil || got.MinDownloadRate != 2<<20 || got.DownloadGrace.Seconds() != 45 || got.NodeRejectURL == "" {
+			t.Fatalf("settings %+v err %v", got, err)
+		}
+		t.Setenv("CARBON_NODE_REJECT_URL", "file:///etc/passwd")
+		if _, err := FromEnv(); err == nil {
+			t.Fatal("non-HTTP reject URL accepted")
+		}
+	})
 	t.Run("long-lived keys refused", func(t *testing.T) {
 		t.Setenv("R2_PLAYBACK_SECRET_ACCESS_KEY", "permanent")
 		if _, err := FromEnv(); err == nil {

@@ -37,6 +37,8 @@ type Storage struct {
 	source   *s3.Client
 	playback *s3.Client
 	timeout  time.Duration
+	minRate  int64
+	grace    time.Duration
 }
 
 // forLease returns a copy that authenticates with the lease's temporary credentials.
@@ -86,6 +88,8 @@ func NewStorage(settings config.Settings) *Storage {
 		sourceBucket: settings.R2SourceBucket,
 		dashBucket:   settings.R2DashBucket,
 		timeout:      settings.HTTPTimeout,
+		minRate:      settings.MinDownloadRate,
+		grace:        settings.DownloadGrace,
 	}
 	if !settings.RosalesCredentials {
 		storage.source = newS3Client(settings, settings.Source)
@@ -163,12 +167,21 @@ func (s *Storage) Download(job api.Job, destination string, check func() error) 
 	defer output.Close()
 	buffer := make([]byte, downloadChunk)
 	var total int64
+	started := time.Now()
 	for {
+		// A trickling connection never trips the idle timer; judge the average rate after a grace window.
+		if s.minRate > 0 {
+			if elapsed := time.Since(started); elapsed >= s.grace && float64(total) < float64(s.minRate)*elapsed.Seconds() {
+				rate := int64(float64(total) / elapsed.Seconds())
+				return &JobFailure{Code: "slow_network", Retryable: true, Detail: fmt.Sprintf("%d B/s after %ds", rate, int(elapsed.Seconds()))}
+			}
+		}
 		if err := check(); err != nil {
 			return err
 		}
 		idle.touch()
-		count, readErr := io.ReadFull(response.Body, buffer)
+		// Read returns whatever arrived so the rate check runs often even on a trickling link.
+		count, readErr := response.Body.Read(buffer)
 		if count > 0 {
 			total += int64(count)
 			if total > job.SourceSize {

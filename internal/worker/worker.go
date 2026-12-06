@@ -7,10 +7,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -230,6 +233,39 @@ type Worker struct {
 	cachedJob *api.Job
 	// encoderFailed stops the loop after the hardware encoder broke mid-job.
 	encoderFailed bool
+	// slowNode stops the loop after this node downloaded a source too slowly to be worth keeping.
+	slowNode bool
+}
+
+// SlowNode is returned by Run after the node was rejected for a too slow network.
+type SlowNode struct{}
+
+func (SlowNode) Error() string { return "slow_network" }
+
+// ErrorCode is the stable machine-readable failure code.
+func (SlowNode) ErrorCode() string { return "slow_network" }
+
+// rejectNode asks the cluster (best effort) to move this instance to another node.
+func (w *Worker) rejectNode(reason string) {
+	if w.settings.NodeRejectURL == "" {
+		Log("worker", "slow_node", nil, nil, Field{"reallocate", "not_configured"})
+		return
+	}
+	start := time.Now()
+	body := strings.NewReader(fmt.Sprintf(`{"reason":%q}`, "carbon: "+reason))
+	request, err := http.NewRequest(http.MethodPost, w.settings.NodeRejectURL, body)
+	status := 0
+	if err == nil {
+		request.Header.Set("Metadata", "true")
+		request.Header.Set("Content-Type", "application/json")
+		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+		var response *http.Response
+		if response, err = client.Do(request); err == nil {
+			status = response.StatusCode
+			response.Body.Close()
+		}
+	}
+	Log("worker", "slow_node", nil, &start, Field{"reallocate", status})
 }
 
 // New creates a worker that stops when stop is closed.
@@ -485,6 +521,9 @@ func (w *Worker) handle(job api.Job, started time.Time, cacheRoot string) (err e
 				return err
 			}
 			code = jobFailure.Code
+			if jobFailure.Code == "slow_network" {
+				w.slowNode = true
+			}
 			result = map[string]any{"status": "failed", "error": map[string]any{"code": jobFailure.Code, "retryable": jobFailure.Retryable}}
 		}
 		return stage("report", job, func() error {
@@ -570,6 +609,11 @@ func (w *Worker) Run() error {
 			Log("claim", "claimed", job, &started)
 			if err := w.handle(*job, time.Now(), cacheRoot); err != nil {
 				return err
+			}
+			if w.slowNode {
+				// The job was already reported as a retryable failure, so another node picks it up.
+				w.rejectNode("source download too slow")
+				return SlowNode{}
 			}
 			if w.encoderFailed {
 				return &media.EncoderUnavailable{}

@@ -28,7 +28,9 @@
       "CARBON_MAX_JOBS": "1",
       "CARBON_RENEW_SECONDS": "20",
       "CARBON_HTTP_TIMEOUT_SECONDS": "30",
-      "CARBON_NODE_REJECT_URL": "http://169.254.169.254/v1/reallocate"
+      "CARBON_NODE_REJECT_URL": "http://169.254.169.254/v1/reallocate",
+      "CARBON_MIN_DOWNLOAD_BYTES_PER_SECOND": "2097152",
+      "CARBON_DOWNLOAD_GRACE_SECONDS": "60"
     }
   }
 }

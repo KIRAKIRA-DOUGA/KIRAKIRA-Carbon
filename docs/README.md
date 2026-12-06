@@ -60,7 +60,9 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 | `CARBON_VIDEO_ENCODER` | `libsvtav1` | 视频编码器：`libsvtav1`（CPU）或 `av1_nvenc`（NVIDIA RTX 40 / 50 系硬件 AV1） |
 | `CARBON_NVENC_PROFILE` | `balanced` | `av1_nvenc` 参数档：`fast` / `balanced` / `quality` |
 | `CARBON_REQUIRE_NVENC` | `false` | `true` 时只允许 `av1_nvenc`，启动后实测 2 秒硬件编码，失败以退出码 `3` 退出，不回退 CPU |
-| `CARBON_NODE_REJECT_URL` | 空 | 可选，NVENC 自检失败时入口脚本请求的节点本地元数据地址，让集群把实例迁移到其他节点 |
+| `CARBON_NODE_REJECT_URL` | 空 | 可选，NVENC 自检失败或下载过慢时请求的节点本地元数据地址，让集群把实例迁移到其他节点 |
+| `CARBON_MIN_DOWNLOAD_BYTES_PER_SECOND` | 空（不检查） | 原片下载最低平均速度（字节/秒）；下载满宽限期后仍低于该值，回报可重试的 `slow_network`、请求换节点并以退出码 `4` 退出 |
+| `CARBON_DOWNLOAD_GRACE_SECONDS` | `60` | 开始判断下载速度前的宽限时间（秒） |
 | `CARBON_WORK_DIR` | `/data/work` | 临时工作目录，启动时加锁隔离 |
 | `CARBON_MAX_SOURCE_BYTES` | `8589934592`（8 GiB） | 原片大小上限 |
 | `CARBON_MAX_OUTPUT_BYTES` | `8589934592`（8 GiB） | 单档产物总大小上限 |
@@ -227,7 +229,7 @@ go run ./cmd/carbon
 
 | `retryable` | 错误码 |
 | --- | --- |
-| `true` | `storage_unavailable`、`storage_access`、`disk_space`、`local_io`、`invalid_output` |
+| `true` | `storage_unavailable`、`storage_access`、`slow_network`、`encoder_unavailable`、`disk_space`、`local_io`、`invalid_output` |
 | `false` | `source_too_large`、`source_duration_limit`、`source_mismatch`、`source_not_found`、`invalid_video`、`job_timeout`、`output_too_large` |
 
 ### 4. `POST /video/asset/carbon/jobs/credentials`（`CARBON_R2_CREDENTIALS=rosales`）

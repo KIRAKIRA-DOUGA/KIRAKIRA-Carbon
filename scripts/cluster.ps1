@@ -81,6 +81,9 @@ switch ($Action) {
 			$environment['CARBON_REQUIRE_NVENC'] = 'true'
 			$environment['CARBON_R2_CREDENTIALS'] = 'rosales'
 			if (-not $environment['CARBON_NODE_REJECT_URL']) { $environment['CARBON_NODE_REJECT_URL'] = 'http://169.254.169.254/v1/reallocate' }
+			# 2 MB/s floor: a 1 GB source must finish downloading within about 8 minutes on a kept node.
+			if (-not $environment['CARBON_MIN_DOWNLOAD_BYTES_PER_SECOND']) { $environment['CARBON_MIN_DOWNLOAD_BYTES_PER_SECOND'] = '2097152' }
+			if (-not $environment['CARBON_DOWNLOAD_GRACE_SECONDS']) { $environment['CARBON_DOWNLOAD_GRACE_SECONDS'] = '60' }
 			if (-not $environment['CARBON_NVENC_PROFILE']) { $environment['CARBON_NVENC_PROFILE'] = 'balanced' }
 			$container = [ordered]@{
 				image                 = $Image

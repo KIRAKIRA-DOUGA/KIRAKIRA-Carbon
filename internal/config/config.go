@@ -55,6 +55,13 @@ type Settings struct {
 	// RosalesCredentials makes Carbon use short-lived R2 credentials issued by Rosales per lease
 	// instead of the long-lived R2_SOURCE_* / R2_PLAYBACK_* keys.
 	RosalesCredentials bool
+	// MinDownloadRate is the slowest acceptable source download in bytes per second, measured after
+	// DownloadGrace. 0 disables the check.
+	MinDownloadRate int64
+	DownloadGrace   time.Duration
+	// NodeRejectURL is an optional node-local endpoint that asks the cluster to move this instance to
+	// another node. Carbon calls it when the node is too slow to be worth keeping.
+	NodeRejectURL string
 }
 
 // R2 credential modes for CARBON_R2_CREDENTIALS.
@@ -293,6 +300,21 @@ func FromEnv() (Settings, error) {
 	}
 	if s.Tier, err = WorkerTier(); err != nil {
 		return s, err
+	}
+	if raw := strings.TrimSpace(os.Getenv("CARBON_MIN_DOWNLOAD_BYTES_PER_SECOND")); raw != "" && raw != "0" {
+		if s.MinDownloadRate, err = ByteCount("CARBON_MIN_DOWNLOAD_BYTES_PER_SECOND", 0); err != nil {
+			return s, err
+		}
+	}
+	if s.DownloadGrace, err = duration("CARBON_DOWNLOAD_GRACE_SECONDS", 60); err != nil {
+		return s, err
+	}
+	if reject := strings.TrimSpace(os.Getenv("CARBON_NODE_REJECT_URL")); reject != "" {
+		parsed, err := url.Parse(reject)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+			return s, &Error{"CARBON_NODE_REJECT_URL"}
+		}
+		s.NodeRejectURL = reject
 	}
 	return s, nil
 }

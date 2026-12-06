@@ -48,12 +48,14 @@ type S3Fixture struct {
 	// for up to 15 s and then fails with 503 SlowDown.
 	AllowGet *Gate
 
-	mu        sync.Mutex
-	changed   chan struct{}
-	sources   map[string][]byte
-	outputs   map[string]Output
-	failGets  int
-	failPuts  int
+	mu       sync.Mutex
+	changed  chan struct{}
+	sources  map[string][]byte
+	outputs  map[string]Output
+	failGets int
+	failPuts int
+	// throttle, when positive, limits GET bodies to this many bytes per second.
+	throttle  int
 	downloads []Download
 	uploads   []string
 	grants    map[string]Grant
@@ -78,6 +80,13 @@ func (s *S3Fixture) AddGrant(sessionToken string, grant Grant) {
 		s.grants = map[string]Grant{}
 	}
 	s.grants[sessionToken] = grant
+}
+
+// SetThrottle limits source downloads to bytesPerSecond (0 disables), emulating a slow node link.
+func (s *S3Fixture) SetThrottle(bytesPerSecond int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.throttle = bytesPerSecond
 }
 
 // SetFailPutCount makes the next n PUTs fail with 403 AccessDenied (an expired presigned or temporary credential).
@@ -255,6 +264,27 @@ func (s *S3Fixture) readSource(w http.ResponseWriter, r *http.Request) {
 			s3Error(w, r, 503, "SlowDown")
 			return
 		}
+	}
+	s.mu.Lock()
+	throttle := s.throttle
+	s.mu.Unlock()
+	if throttle > 0 && r.Method == http.MethodGet {
+		h := w.Header()
+		h.Set("Content-Length", strconv.Itoa(len(data)))
+		h.Set("ETag", objectETag)
+		h.Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(200)
+		chunk := max(1, throttle/10)
+		for offset := 0; offset < len(data); offset += chunk {
+			if _, err := w.Write(data[offset:min(len(data), offset+chunk)]); err != nil {
+				return
+			}
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		return
 	}
 	respondS3(w, r, 200, data, map[string]string{
 		"ETag": objectETag, "Content-Type": "application/octet-stream",

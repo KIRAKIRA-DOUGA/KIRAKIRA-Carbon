@@ -3,7 +3,9 @@ package acceptance
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -153,6 +155,51 @@ func TestFailedUploadNeverReportsReady(t *testing.T) {
 	if len(commits) != 1 || commits[0].Result["status"] != "failed" ||
 		!jsonEqualMap(commits[0].Result["error"], failure("storage_access", true)) {
 		t.Fatalf("result = %v, want failed storage_access retryable", commits)
+	}
+}
+
+func TestSlowDownloadRequeuesJobAndRejectsNode(t *testing.T) {
+	s := newSuite(t)
+	data := s.makeSample("sample.mp4", sampleOptions{size: "1280x720", rate: 30, seconds: 4})
+	storage := testsupport.NewS3Fixture()
+	storage.SetSource("source/slow-upload", data)
+	storage.SetThrottle(20 * 1024) // 20 KB/s, far below the 1 MB/s floor
+	queue := newQueue(t, []map[string]any{makeJob("slow", "540p", "source/slow-upload", data, nil)}, testsupport.QueueOptions{})
+	jobsURL, _ := serve(t, queue.Handler())
+	s3URL, _ := serve(t, storage.Handler())
+	rejected := make(chan string, 1)
+	rejectURL, _ := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case rejected <- r.Header.Get("Metadata"):
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	w := s.worker(jobsURL, s3URL, "", map[string]string{
+		"CARBON_MIN_DOWNLOAD_BYTES_PER_SECOND": strconv.Itoa(1 << 20),
+		"CARBON_DOWNLOAD_GRACE_SECONDS":        "1",
+		"CARBON_NODE_REJECT_URL":               rejectURL + "/v1/reallocate",
+	})
+	w.expectExit(4, 30*time.Second)
+	s.waitForCleanup(w)
+	commits := ofKind(queue.Events(), "result_committed")
+	if len(commits) != 1 || !jsonEqualMap(commits[0].Result["error"], failure("slow_network", true)) {
+		t.Fatalf("result = %v, want failed slow_network retryable", commits)
+	}
+	if _, ok := queue.QueuedAfter("slow"); !ok {
+		t.Error("slow job was not requeued for another node")
+	}
+	select {
+	case header := <-rejected:
+		if header != "true" {
+			t.Errorf("reallocate request Metadata header = %q", header)
+		}
+	default:
+		t.Error("node was not asked to reallocate")
+	}
+	if u := storage.Uploads(); len(u) > 0 {
+		t.Errorf("unexpected uploads %v", u)
 	}
 }
 

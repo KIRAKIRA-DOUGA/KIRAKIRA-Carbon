@@ -17,6 +17,9 @@ import (
 // ExitEncoderUnavailable is returned when the required hardware encoder is missing or broken.
 const ExitEncoderUnavailable = 3
 
+// ExitSlowNode is returned after the node downloaded a source too slowly and asked to be replaced.
+const ExitSlowNode = 4
+
 func main() {
 	os.Exit(run())
 }
@@ -56,6 +59,9 @@ func run() (code int) {
 		if errors.As(err, new(*media.EncoderUnavailable)) {
 			// A distinct exit code lets the scheduler treat this as a bad node instead of a bad job.
 			return ExitEncoderUnavailable
+		}
+		if errors.As(err, new(worker.SlowNode)) {
+			return ExitSlowNode
 		}
 		return 1
 	}
