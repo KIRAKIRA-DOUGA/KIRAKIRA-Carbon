@@ -4,6 +4,7 @@
 package worker
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -273,7 +274,7 @@ func New(settings config.Settings, stop <-chan struct{}) *Worker {
 	return &Worker{
 		settings: settings,
 		stop:     stop,
-		client:   api.NewClient(settings.RosalesURL, settings.Token, settings.HTTPTimeout, settings.Tier),
+		client:   api.NewClient(settings.RosalesURL, settings.Token, settings.HTTPTimeout, settings.Tiers),
 		storage:  NewStorage(settings),
 	}
 }
@@ -447,12 +448,13 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 	var keys []string
 	err = stage("upload", job, func() error {
 		// Fetch fresh credentials after encoding so their TTL only has to cover the upload.
-		credentials, err := w.leaseCredentials(job, check)
+		refreshCredentials := func() (*api.LeaseCredentials, error) { return w.leaseCredentials(job, check) }
+		credentials, err := refreshCredentials()
 		if err != nil {
 			return err
 		}
 		var uploadErr error
-		keys, uploadErr = w.storage.forLease(credentials).Upload(job, output, names, check)
+		keys, uploadErr = w.storage.forLease(credentials).Upload(job, output, names, check, refreshCredentials)
 		return uploadErr
 	})
 	if err != nil {
@@ -547,6 +549,12 @@ func (w *Worker) handle(job api.Job, started time.Time, cacheRoot string) (err e
 		err = nil
 	case errors.As(err, new(Stopping)):
 		outcome = "stopping"
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if releaseErr := w.client.Release(ctx, job); releaseErr != nil {
+			Log("release", "failed", &job, &start, Field{"code", ErrorCode(releaseErr)})
+		}
 		err = nil
 	case errors.As(err, &apiErr):
 		code = apiErr.Code
@@ -562,7 +570,7 @@ func isLocalError(err error) bool {
 	return errors.As(err, &pathErr) || errors.As(err, &linkErr) || errors.As(err, &syscallErr)
 }
 
-// Run claims and processes jobs until the queue is empty, the job limit is reached or stop is closed.
+// Run claims and processes jobs until the job limit is reached, stop is closed or the queue is empty with polling disabled.
 func (w *Worker) Run() error {
 	release, err := openWorkspace(w.settings.WorkDir)
 	if err != nil {
@@ -575,7 +583,7 @@ func (w *Worker) Run() error {
 	}
 	defer os.RemoveAll(cacheRoot)
 	w.cachedJob = nil
-	if w.settings.Video.Encoder == media.EncoderNVENCAV1 || w.settings.RequireNVENC {
+	if !w.settings.SkipStartupProbe && (w.settings.Video.Encoder == media.EncoderNVENCAV1 || w.settings.RequireNVENC) {
 		// Probe before claiming so a node without a working NVENC never takes a lease.
 		start := time.Now()
 		if err := media.ProbeEncoder(w.settings.Video, cacheRoot, 60*time.Second); err != nil {
@@ -602,22 +610,30 @@ func (w *Worker) Run() error {
 		}
 		if job == nil {
 			Log("claim", "empty", nil, &started)
-			break
+			if w.settings.IdlePollInterval == 0 {
+				break
+			}
+			select {
+			case <-w.stop:
+			case <-time.After(w.settings.IdlePollInterval):
+			}
+			continue
 		}
 		handled++
-		if !stopped(w.stop) {
-			Log("claim", "claimed", job, &started)
-			if err := w.handle(*job, time.Now(), cacheRoot); err != nil {
-				return err
-			}
-			if w.slowNode {
-				// The job was already reported as a retryable failure, so another node picks it up.
-				w.rejectNode("source download too slow")
-				return SlowNode{}
-			}
-			if w.encoderFailed {
-				return &media.EncoderUnavailable{}
-			}
+		Log("claim", "claimed", job, &started)
+		if err := w.handle(*job, time.Now(), cacheRoot); err != nil {
+			return err
+		}
+		if stopped(w.stop) {
+			break
+		}
+		if w.slowNode {
+			// The job was already reported as a retryable failure, so another node picks it up.
+			w.rejectNode("source download too slow")
+			return SlowNode{}
+		}
+		if w.encoderFailed {
+			return &media.EncoderUnavailable{}
 		}
 	}
 	Log("worker", "stopped", nil, nil)

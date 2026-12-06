@@ -79,20 +79,29 @@ func TestParseJobRejectsLooseTypes(t *testing.T) {
 	}
 }
 
-func TestClaimRejectsMismatchedTier(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Carbon-Tier") != "540p" || r.Header.Get("Authorization") != "Bearer token" {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(claimed(map[string]any{"tier": "720p",
-			"outputPrefix": "dash/a/b/720p/" + strings.Repeat("0", 32) + "/"}))
-	}))
-	defer server.Close()
-	client := NewClient(server.URL, "token", time.Second, "540p")
-	var apiErr *Error
-	if _, err := client.Claim(""); !errors.As(err, &apiErr) || apiErr.Code != "invalid_claim" {
-		t.Fatalf("expected invalid_claim, got %v", err)
+func TestClaimValidatesReturnedTier(t *testing.T) {
+	for _, tier := range []string{"540p", "720p", "1080p"} {
+		t.Run(tier, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Carbon-Tier") != "540p,720p" || r.Header.Get("Authorization") != "Bearer token" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(claimed(map[string]any{"tier": tier,
+					"outputPrefix": "dash/a/b/" + tier + "/" + strings.Repeat("0", 32) + "/"}))
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "token", time.Second, []string{"540p", "720p"})
+			job, err := client.Claim("")
+			if tier == "1080p" {
+				var apiErr *Error
+				if !errors.As(err, &apiErr) || apiErr.Code != "invalid_claim" {
+					t.Fatalf("expected invalid_claim, got %v", err)
+				}
+			} else if err != nil || job.Tier != tier {
+				t.Fatalf("expected %s, got %+v, %v", tier, job, err)
+			}
+		})
 	}
 }
 
@@ -117,7 +126,7 @@ func TestPostStatusMapping(t *testing.T) {
 			}
 			w.WriteHeader(c.status)
 		}))
-		client := NewClient(server.URL, "token", time.Second, "")
+		client := NewClient(server.URL, "token", time.Second, nil)
 		_, err := client.Claim("")
 		server.Close()
 		var apiErr *Error
@@ -130,7 +139,7 @@ func TestPostStatusMapping(t *testing.T) {
 	}))
 	defer server.Close()
 	var apiErr *Error
-	if _, err := NewClient(server.URL, "token", time.Second, "").Claim(""); !errors.As(err, &apiErr) || apiErr.Code != "invalid_response" {
+	if _, err := NewClient(server.URL, "token", time.Second, nil).Claim(""); !errors.As(err, &apiErr) || apiErr.Code != "invalid_response" {
 		t.Fatalf("oversized response: %v", err)
 	}
 }
@@ -153,7 +162,7 @@ func TestRenewAndResult(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	client := NewClient(server.URL, "token", time.Second, "")
+	client := NewClient(server.URL, "token", time.Second, nil)
 	job := Job{JobID: "job", LeaseID: "lease"}
 	if until, err := client.Renew(job); err != nil || until != 1775000060000 {
 		t.Fatalf("renew %d %v", until, err)

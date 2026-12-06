@@ -3,6 +3,7 @@ package testsupport
 import (
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/xml"
 	"io"
 	"maps"
 	"net/http"
@@ -41,19 +42,38 @@ type Output struct {
 	ContentType string
 }
 
-// S3Fixture is an in-memory S3 endpoint for Carbon's GetObject and PutObject
-// calls. All methods are goroutine-safe.
+// MultipartCall records an operation during a multipart upload.
+type MultipartCall struct {
+	Action     string
+	PartNumber int
+	Size       int64
+	Token      string
+}
+
+type multipartUpload struct {
+	key         string
+	contentType string
+	parts       map[int][]byte
+}
+
+// S3Fixture is an in-memory S3 endpoint for Carbon's downloads and uploads.
+// All methods are goroutine-safe.
 type S3Fixture struct {
 	// AllowGet gates successful GET responses: while cleared, a GET blocks
 	// for up to 15 s and then fails with 503 SlowDown.
 	AllowGet *Gate
 
-	mu       sync.Mutex
-	changed  chan struct{}
-	sources  map[string][]byte
-	outputs  map[string]Output
-	failGets int
-	failPuts int
+	mu                  sync.Mutex
+	changed             chan struct{}
+	sources             map[string][]byte
+	outputs             map[string]Output
+	failGets            int
+	failPuts            int
+	failPutsTemporarily int
+	multipart           map[string]*multipartUpload
+	multipartCalls      []MultipartCall
+	failParts           map[int]int
+	nextUploadID        int
 	// throttle, when positive, limits GET bodies to this many bytes per second.
 	throttle  int
 	downloads []Download
@@ -96,6 +116,27 @@ func (s *S3Fixture) SetFailPutCount(n int) {
 	s.failPuts = n
 }
 
+// SetTemporaryPutFailures makes the next n PutObject requests fail after consuming their bodies.
+func (s *S3Fixture) SetTemporaryPutFailures(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failPutsTemporarily = n
+}
+
+// SetTemporaryPartFailures makes the next n attempts for partNumber fail after consuming their bodies.
+func (s *S3Fixture) SetTemporaryPartFailures(partNumber, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failParts[partNumber] = n
+}
+
+// MultipartCalls returns the multipart operations in request order.
+func (s *S3Fixture) MultipartCalls() []MultipartCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.multipartCalls)
+}
+
 // allowed reports whether r may access bucket/key. Static keys keep their original prefix rules;
 // session tokens must match a live grant for the exact object or prefix.
 func (s *S3Fixture) allowed(r *http.Request, bucket, key, staticKey string, write bool) bool {
@@ -118,10 +159,12 @@ func (s *S3Fixture) allowed(r *http.Request, bucket, key, staticKey string, writ
 // NewS3Fixture returns an empty fixture with AllowGet set.
 func NewS3Fixture() *S3Fixture {
 	return &S3Fixture{
-		AllowGet: NewGate(true),
-		changed:  make(chan struct{}),
-		sources:  map[string][]byte{},
-		outputs:  map[string]Output{},
+		AllowGet:  NewGate(true),
+		changed:   make(chan struct{}),
+		sources:   map[string][]byte{},
+		outputs:   map[string]Output{},
+		multipart: map[string]*multipartUpload{},
+		failParts: map[int]int{},
 	}
 }
 
@@ -186,6 +229,11 @@ func (s *S3Fixture) WaitForDownloads(count int, timeout time.Duration) bool {
 func (s *S3Fixture) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "close")
+		query := r.URL.Query()
+		if query.Has("uploads") || query.Has("uploadId") {
+			s.writeMultipart(w, r)
+			return
+		}
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
 			s.readSource(w, r)
@@ -307,6 +355,12 @@ func (s *S3Fixture) writeOutput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	if s.failPutsTemporarily > 0 {
+		s.failPutsTemporarily--
+		s.mu.Unlock()
+		s3Error(w, r, 503, "SlowDown")
+		return
+	}
 	if s.failPuts > 0 {
 		s.failPuts--
 		s.mu.Unlock()
@@ -319,4 +373,114 @@ func (s *S3Fixture) writeOutput(w http.ResponseWriter, r *http.Request) {
 	s.changed = make(chan struct{})
 	s.mu.Unlock()
 	respondS3(w, r, 200, nil, map[string]string{"ETag": ETag(data)})
+}
+
+func (s *S3Fixture) writeMultipart(w http.ResponseWriter, r *http.Request) {
+	bucket, key := coordinates(r)
+	if bucket != DashBucket || !strings.HasPrefix(key, "dash/") || !s.allowed(r, bucket, key, PlaybackID, true) {
+		s3Error(w, r, 403, "AccessDenied")
+		return
+	}
+	q := r.URL.Query()
+	uploadID := q.Get("uploadId")
+	partNumber, _ := strconv.Atoi(q.Get("partNumber"))
+	call := MultipartCall{PartNumber: partNumber, Size: r.ContentLength, Token: r.Header.Get("X-Amz-Security-Token")}
+	if r.Method == http.MethodPut {
+		if partNumber < 1 || r.ContentLength < 0 || r.ContentLength > 64<<20 {
+			s3Error(w, r, 400, "InvalidPart")
+			return
+		}
+		call.Action = "part"
+		s.mu.Lock()
+		s.multipartCalls = append(s.multipartCalls, call)
+		s.mu.Unlock()
+		data := make([]byte, int(r.ContentLength))
+		if _, err := io.ReadFull(r.Body, data); err != nil {
+			s3Error(w, r, 400, "IncompleteBody")
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		upload := s.multipart[uploadID]
+		if upload == nil || upload.key != key {
+			s3Error(w, r, 404, "NoSuchUpload")
+			return
+		}
+		if s.failParts[partNumber] > 0 {
+			s.failParts[partNumber]--
+			s3Error(w, r, 503, "SlowDown")
+			return
+		}
+		upload.parts[partNumber] = data
+		respondS3(w, r, 200, nil, map[string]string{"ETag": ETag(data)})
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.Method == http.MethodPost && q.Has("uploads") {
+		call.Action = "create"
+		s.multipartCalls = append(s.multipartCalls, call)
+		s.nextUploadID++
+		uploadID := strconv.Itoa(s.nextUploadID)
+		s.multipart[uploadID] = &multipartUpload{key: key, contentType: r.Header.Get("Content-Type"), parts: map[int][]byte{}}
+		respondS3(w, r, 200, []byte("<InitiateMultipartUploadResult><UploadId>"+uploadID+"</UploadId></InitiateMultipartUploadResult>"),
+			map[string]string{"Content-Type": "application/xml"})
+		return
+	}
+	upload := s.multipart[uploadID]
+	if upload == nil || upload.key != key {
+		s3Error(w, r, 404, "NoSuchUpload")
+		return
+	}
+	switch r.Method {
+	case http.MethodDelete:
+		call.Action = "abort"
+		s.multipartCalls = append(s.multipartCalls, call)
+		delete(s.multipart, uploadID)
+		respondS3(w, r, 204, nil, nil)
+	case http.MethodPost:
+		call.Action = "complete"
+		s.multipartCalls = append(s.multipartCalls, call)
+		if err := s.completeMultipart(r, upload); err != nil {
+			s3Error(w, r, 400, "InvalidPart")
+			return
+		}
+		delete(s.multipart, uploadID)
+		respondS3(w, r, 200, []byte("<CompleteMultipartUploadResult/>"), map[string]string{"Content-Type": "application/xml"})
+	default:
+		http.Error(w, "Unsupported method", http.StatusNotImplemented)
+	}
+}
+
+func (s *S3Fixture) completeMultipart(r *http.Request, upload *multipartUpload) error {
+	var request struct {
+		Parts []struct {
+			Number int `xml:"PartNumber"`
+			ETag   string
+		} `xml:"Part"`
+	}
+	if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
+		return err
+	}
+	if len(request.Parts) == 0 || len(request.Parts) != len(upload.parts) {
+		return io.ErrUnexpectedEOF
+	}
+	var size int
+	for index, part := range request.Parts {
+		data, ok := upload.parts[part.Number]
+		if !ok || part.Number != index+1 || part.ETag != ETag(data) {
+			return io.ErrUnexpectedEOF
+		}
+		size += len(data)
+	}
+	data := make([]byte, 0, size)
+	for _, part := range request.Parts {
+		data = append(data, upload.parts[part.Number]...)
+	}
+	s.outputs[upload.key] = Output{Data: data, ContentType: upload.contentType}
+	s.uploads = append(s.uploads, upload.key)
+	close(s.changed)
+	s.changed = make(chan struct{})
+	return nil
 }

@@ -16,6 +16,7 @@ if [ "${CARBON_REQUIRE_NVENC:-false}" = "true" ]; then
 		fi
 		exit 3
 	fi
+	export CARBON_SKIP_STARTUP_PROBE=true
 fi
 # exec keeps carbon as PID 1 so SIGTERM reaches it directly and FFmpeg is stopped and cleaned up.
 exec /usr/local/bin/carbon "$@"

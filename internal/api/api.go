@@ -5,12 +5,14 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -208,18 +210,18 @@ func (job Job) LeaseFields() map[string]any {
 type Client struct {
 	BaseURL string
 	Token   string
-	Tier    string
+	Tiers   []string
 	HTTP    *http.Client
 }
 
 // NewClient builds a client that never follows redirects and ignores proxy settings.
-func NewClient(baseURL, token string, timeout time.Duration, tier string) *Client {
+func NewClient(baseURL, token string, timeout time.Duration, tiers []string) *Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	return &Client{
 		BaseURL: baseURL,
 		Token:   token,
-		Tier:    tier,
+		Tiers:   slices.Clone(tiers),
 		HTTP: &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
@@ -234,20 +236,20 @@ func temporaryStatus(status int) bool {
 	return status == 408 || status == 429 || (status >= 500 && status < 600)
 }
 
-// Post sends one Job API request and returns the status and decoded JSON object.
-func (c *Client) Post(action string, body map[string]any) (int, map[string]json.RawMessage, error) {
+// post sends one Job API request and returns the status and decoded JSON object.
+func (c *Client) post(ctx context.Context, action string, body map[string]any) (int, map[string]json.RawMessage, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return 0, nil, &Error{Code: "invalid_request"}
 	}
-	request, err := http.NewRequest(http.MethodPost, c.BaseURL+Path+"/"+action, bytes.NewReader(payload))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+Path+"/"+action, bytes.NewReader(payload))
 	if err != nil {
 		return 0, nil, &Error{Code: "network", Temporary: true}
 	}
 	request.Header.Set("Authorization", "Bearer "+c.Token)
 	request.Header.Set("Content-Type", "application/json")
-	if action == "claim" && c.Tier != "" {
-		request.Header.Set("X-Carbon-Tier", c.Tier)
+	if action == "claim" && len(c.Tiers) != 0 {
+		request.Header.Set("X-Carbon-Tier", strings.Join(c.Tiers, ","))
 	}
 	response, err := c.HTTP.Do(request)
 	if err != nil {
@@ -286,7 +288,7 @@ func (c *Client) Claim(sourceKey string) (*Job, error) {
 	if sourceKey != "" {
 		body["sourceKey"] = sourceKey
 	}
-	status, fields, err := c.Post("claim", body)
+	status, fields, err := c.post(context.Background(), "claim", body)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +296,7 @@ func (c *Client) Claim(sourceKey string) (*Job, error) {
 		return nil, nil
 	}
 	if status == 200 {
-		if job, err := ParseJob(fields); err == nil && (c.Tier == "" || job.Tier == c.Tier) {
+		if job, err := ParseJob(fields); err == nil && (len(c.Tiers) == 0 || slices.Contains(c.Tiers, job.Tier)) {
 			return &job, nil
 		}
 	}
@@ -303,7 +305,7 @@ func (c *Client) Claim(sourceKey string) (*Job, error) {
 
 // Renew extends the lease. It returns 0 when the lease is gone.
 func (c *Client) Renew(job Job) (int64, error) {
-	status, fields, err := c.Post("renew", job.LeaseFields())
+	status, fields, err := c.post(context.Background(), "renew", job.LeaseFields())
 	if err != nil {
 		return 0, err
 	}
@@ -316,6 +318,18 @@ func (c *Client) Renew(job Job) (int64, error) {
 		}
 	}
 	return 0, &Error{Code: "invalid_renewal"}
+}
+
+// Release returns the current lease to the queue. A stale lease needs no further cleanup.
+func (c *Client) Release(ctx context.Context, job Job) error {
+	status, _, err := c.post(ctx, "release", job.LeaseFields())
+	if err != nil {
+		return err
+	}
+	if status != 204 && status != 409 {
+		return &Error{Code: "invalid_release_response"}
+	}
+	return nil
 }
 
 // TemporaryCredentials is one short-lived R2 credential scoped by Rosales to the current lease.
@@ -366,7 +380,7 @@ func parseTemporaryCredentials(raw json.RawMessage) (TemporaryCredentials, error
 
 // Credentials requests short-lived R2 credentials for the job's lease. It returns nil when the lease is gone.
 func (c *Client) Credentials(job Job) (*LeaseCredentials, error) {
-	status, fields, err := c.Post("credentials", job.LeaseFields())
+	status, fields, err := c.post(context.Background(), "credentials", job.LeaseFields())
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +403,7 @@ func (c *Client) Result(job Job, result map[string]any) (bool, error) {
 	for key, value := range result {
 		body[key] = value
 	}
-	status, _, err := c.Post("result", body)
+	status, _, err := c.post(context.Background(), "result", body)
 	if err != nil {
 		return false, err
 	}

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -46,12 +47,16 @@ type Settings struct {
 	HTTPTimeout      time.Duration
 	// MaxJobs is 0 when unlimited.
 	MaxJobs int
-	// Tier is empty when any tier may be claimed.
-	Tier string
+	// Tiers is empty when any tier may be claimed.
+	Tiers []string
+	// IdlePollInterval is 0 when an empty queue should end the worker.
+	IdlePollInterval time.Duration
 	// Video selects the AV1 encoder and NVENC profile.
 	Video media.VideoEncoding
 	// RequireNVENC refuses to start unless av1_nvenc is configured and passes a real encode probe.
 	RequireNVENC bool
+	// SkipStartupProbe skips the Go probe when the entrypoint has already checked NVENC.
+	SkipStartupProbe bool
 	// RosalesCredentials makes Carbon use short-lived R2 credentials issued by Rosales per lease
 	// instead of the long-lived R2_SOURCE_* / R2_PLAYBACK_* keys.
 	RosalesCredentials bool
@@ -162,13 +167,43 @@ func JobLimit(name string) (int, error) {
 	return value, nil
 }
 
-// WorkerTier parses CARBON_TIER. Empty means any tier.
-func WorkerTier() (string, error) {
-	tier := os.Getenv("CARBON_TIER")
-	if tier != "" && !media.IsTier(tier) {
-		return "", &Error{"CARBON_TIER"}
+// WorkerTiers parses CARBON_TIER. Empty means any tier.
+func WorkerTiers() ([]string, error) {
+	const name = "CARBON_TIER"
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return nil, nil
 	}
-	return tier, nil
+	var tiers []string
+	for _, tier := range strings.Split(raw, ",") {
+		tier = strings.TrimSpace(tier)
+		if !media.IsTier(tier) {
+			return nil, &Error{name}
+		}
+		if !slices.Contains(tiers, tier) {
+			tiers = append(tiers, tier)
+		}
+	}
+	return tiers, nil
+}
+
+func idlePollInterval() (time.Duration, error) {
+	const name = "CARBON_IDLE_POLL_SECONDS"
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, nil
+	}
+	seconds, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsInf(seconds, 0) || math.IsNaN(seconds) || seconds < 0 {
+		return 0, &Error{name}
+	}
+	if seconds == 0 {
+		return 0, nil
+	}
+	if seconds >= math.MaxInt64/float64(time.Second) {
+		return time.Duration(math.MaxInt64), nil
+	}
+	return max(time.Duration(seconds*float64(time.Second)), 1), nil
 }
 
 // Endpoint validates an HTTPS base URL (or loopback HTTP when localHTTP is set).
@@ -263,6 +298,9 @@ func FromEnv() (Settings, error) {
 	if s.RequireNVENC, err = boolean("CARBON_REQUIRE_NVENC"); err != nil {
 		return s, err
 	}
+	if s.SkipStartupProbe, err = boolean("CARBON_SKIP_STARTUP_PROBE"); err != nil {
+		return s, err
+	}
 	if s.RequireNVENC && s.Video.Encoder != media.EncoderNVENCAV1 {
 		// Never fall back to the slow CPU encoder on a billed GPU node.
 		return s, &Error{"CARBON_VIDEO_ENCODER must be av1_nvenc when CARBON_REQUIRE_NVENC=true"}
@@ -298,7 +336,10 @@ func FromEnv() (Settings, error) {
 	if s.MaxJobs, err = JobLimit("CARBON_MAX_JOBS"); err != nil {
 		return s, err
 	}
-	if s.Tier, err = WorkerTier(); err != nil {
+	if s.Tiers, err = WorkerTiers(); err != nil {
+		return s, err
+	}
+	if s.IdlePollInterval, err = idlePollInterval(); err != nil {
 		return s, err
 	}
 	if raw := strings.TrimSpace(os.Getenv("CARBON_MIN_DOWNLOAD_BYTES_PER_SECOND")); raw != "" && raw != "0" {

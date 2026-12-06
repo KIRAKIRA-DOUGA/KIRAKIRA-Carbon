@@ -20,13 +20,21 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/api"
 	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/config"
 )
 
-const downloadChunk = 256 * 1024
+const (
+	downloadChunk                 = 256 * 1024
+	uploadPartSize                = 64 << 20
+	maxUploadSize                 = 8 << 30
+	maxUploadRetries              = 3
+	uploadCredentialRefreshWindow = 10 * time.Minute
+)
 
 // Storage downloads sources from the private bucket and uploads DASH output.
 type Storage struct {
@@ -34,11 +42,12 @@ type Storage struct {
 	sourceBucket string
 	dashBucket   string
 	// source and playback are nil when Rosales issues per-lease credentials.
-	source   *s3.Client
-	playback *s3.Client
-	timeout  time.Duration
-	minRate  int64
-	grace    time.Duration
+	source         *s3.Client
+	playback       *s3.Client
+	playbackExpiry time.Time
+	timeout        time.Duration
+	minRate        int64
+	grace          time.Duration
 }
 
 // forLease returns a copy that authenticates with the lease's temporary credentials.
@@ -49,8 +58,31 @@ func (s *Storage) forLease(credentials *api.LeaseCredentials) *Storage {
 	}
 	lease := *s
 	lease.source = newS3ClientWithToken(s.settings, credentials.Source.AccessKeyID, credentials.Source.SecretAccessKey, credentials.Source.SessionToken)
-	lease.playback = newS3ClientWithToken(s.settings, credentials.Output.AccessKeyID, credentials.Output.SecretAccessKey, credentials.Output.SessionToken)
+	lease.setPlaybackCredentials(credentials.Output)
 	return &lease
+}
+
+func (s *Storage) setPlaybackCredentials(credentials api.TemporaryCredentials) {
+	s.playback = newS3ClientWithToken(s.settings, credentials.AccessKeyID, credentials.SecretAccessKey, credentials.SessionToken)
+	s.playbackExpiry = credentials.Expires
+}
+
+func (s *Storage) refreshPlaybackCredentials(refresh func() (*api.LeaseCredentials, error), minimumTTL time.Duration) error {
+	if s.playbackExpiry.IsZero() || time.Until(s.playbackExpiry) >= minimumTTL {
+		return nil
+	}
+	if refresh == nil {
+		return failure("storage_access", true)
+	}
+	credentials, err := refresh()
+	if err != nil {
+		return err
+	}
+	if credentials == nil {
+		return LeaseLost{}
+	}
+	s.setPlaybackCredentials(credentials.Output)
+	return nil
 }
 
 func newS3Client(settings config.Settings, keys config.R2Credentials) *s3.Client {
@@ -210,33 +242,48 @@ func (s *Storage) Download(job api.Job, destination string, check func() error) 
 	return check()
 }
 
-// checkedFile polls check on every read so uploads stop promptly when the lease is lost.
-type checkedFile struct {
-	file  *os.File
-	check func() error
-	idle  *idleTimer
-	mu    sync.Mutex
-	err   error
+// checkedUpload polls check on every read so uploads stop promptly when the lease is lost.
+type checkedUpload struct {
+	stream io.ReadSeeker
+	check  func() error
+	idle   *idleTimer
+	mu     sync.Mutex
+	err    error
+	done   bool
 }
 
-func (c *checkedFile) Read(buffer []byte) (int, error) {
+func (c *checkedUpload) Read(buffer []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done {
+		return 0, io.EOF
+	}
 	if err := c.check(); err != nil {
-		c.mu.Lock()
 		c.err = err
-		c.mu.Unlock()
 		return 0, err
 	}
 	c.idle.touch()
-	return c.file.Read(buffer)
+	n, err := c.stream.Read(buffer)
+	if err != nil && !errors.Is(err, io.EOF) {
+		c.err = err
+	}
+	return n, err
 }
 
-func (c *checkedFile) Seek(offset int64, whence int) (int64, error) {
-	return c.file.Seek(offset, whence)
-}
-
-func (c *checkedFile) checkErr() error {
+func (c *checkedUpload) Seek(offset int64, whence int) (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.done {
+		return 0, io.ErrClosedPipe
+	}
+	return c.stream.Seek(offset, whence)
+}
+
+func (c *checkedUpload) finish() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A transport may keep reading after an early error response. Stop it before seeking for a retry.
+	c.done = true
 	return c.err
 }
 
@@ -247,10 +294,146 @@ func contentType(name string) string {
 	return "video/mp4"
 }
 
-func (s *Storage) uploadOne(job api.Job, output, name string, check func() error) (string, error) {
+func temporaryUploadError(err error) bool {
+	var response *awshttp.ResponseError
+	if errors.As(err, &response) {
+		status := response.HTTPStatusCode()
+		return status == 408 || status == 429 || (status >= 500 && status < 600)
+	}
+	var sendErr *smithyhttp.RequestSendError
+	return errors.As(err, &sendErr) || errors.Is(err, context.Canceled) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func (s *Storage) sendUploadBody(stream io.ReadSeeker, check func() error, send func(context.Context, io.ReadSeeker) error) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idle := newIdleTimer(cancel, s.timeout)
+	defer idle.stop()
+	body := &checkedUpload{stream: stream, check: check, idle: idle}
+	err := send(ctx, body)
+	if checkErr := body.finish(); checkErr != nil {
+		return checkErr
+	}
+	return err
+}
+
+func (s *Storage) uploadBody(stream io.ReadSeeker, check, ensureCredentials func() error, send func(context.Context, io.ReadSeeker) error) error {
+	for attempt := 0; ; attempt++ {
+		if err := check(); err != nil {
+			return err
+		}
+		if err := ensureCredentials(); err != nil {
+			return err
+		}
+		if _, err := stream.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		err := s.sendUploadBody(stream, check, send)
+		if checkErr := check(); checkErr != nil {
+			return checkErr
+		}
+		if err == nil || !temporaryUploadError(err) || attempt == maxUploadRetries {
+			return err
+		}
+		time.Sleep(250 * time.Millisecond << attempt)
+	}
+}
+
+func (s *Storage) putObject(key, mediaType string, file *os.File, size int64, check, ensureCredentials func() error) error {
+	return s.uploadBody(file, check, ensureCredentials, func(ctx context.Context, body io.ReadSeeker) error {
+		_, err := s.playback.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:        aws.String(s.dashBucket),
+			Key:           aws.String(key),
+			Body:          body,
+			ContentLength: aws.Int64(size),
+			ContentType:   aws.String(mediaType),
+		}, s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware))
+		return err
+	})
+}
+
+func (s *Storage) uploadMultipart(job api.Job, key, mediaType string, file *os.File, size int64, check, ensureCredentials func() error) error {
+	if err := ensureCredentials(); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	bucket, objectKey := aws.String(s.dashBucket), aws.String(key)
+	createCtx, cancelCreate := context.WithTimeout(context.Background(), s.timeout)
+	created, err := s.playback.CreateMultipartUpload(createCtx, &s3.CreateMultipartUploadInput{
+		Bucket: bucket, Key: objectKey, ContentType: aws.String(mediaType),
+	})
+	cancelCreate()
+	if err != nil {
+		return err
+	}
+	uploadID := created.UploadId
+	if aws.ToString(uploadID) == "" {
+		return failure("storage_unavailable", true)
+	}
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		start := time.Now()
+		abortCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := s.playback.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+			Bucket: bucket, Key: objectKey, UploadId: uploadID,
+		})
+		var missing *types.NoSuchUpload
+		if err != nil && !errors.As(err, &missing) {
+			Log("upload", "abort_failed", &job, &start)
+		}
+	}()
+
+	parts := make([]types.CompletedPart, 0, (size+uploadPartSize-1)/uploadPartSize)
+	for offset, partNumber := int64(0), int32(1); offset < size; offset, partNumber = offset+uploadPartSize, partNumber+1 {
+		length := min(size-offset, uploadPartSize)
+		reader := io.NewSectionReader(file, offset, length)
+		var part *s3.UploadPartOutput
+		err := s.uploadBody(reader, check, ensureCredentials, func(ctx context.Context, body io.ReadSeeker) error {
+			var err error
+			part, err = s.playback.UploadPart(ctx, &s3.UploadPartInput{
+				Bucket: bucket, Key: objectKey, UploadId: uploadID, PartNumber: aws.Int32(partNumber),
+				Body: body, ContentLength: aws.Int64(length),
+			}, s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware))
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if aws.ToString(part.ETag) == "" {
+			return failure("storage_unavailable", true)
+		}
+		parts = append(parts, types.CompletedPart{PartNumber: aws.Int32(partNumber), ETag: part.ETag})
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := ensureCredentials(); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	completeCtx, cancelComplete := context.WithTimeout(context.Background(), s.timeout)
+	defer cancelComplete()
+	_, err = s.playback.CompleteMultipartUpload(completeCtx, &s3.CompleteMultipartUploadInput{
+		Bucket: bucket, Key: objectKey, UploadId: uploadID, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+	})
+	if checkErr := check(); checkErr != nil {
+		return checkErr
+	}
+	completed = err == nil
+	return err
+}
+
+func (s *Storage) uploadOne(job api.Job, output, name string, check func() error, refresh func() (*api.LeaseCredentials, error)) (string, error) {
 	key := job.OutputPrefix + name
-	path := filepath.Join(output, name)
-	file, err := os.Open(path)
+	file, err := os.Open(filepath.Join(output, name))
 	if err != nil {
 		return "", err
 	}
@@ -259,35 +442,38 @@ func (s *Storage) uploadOne(job api.Job, output, name string, check func() error
 	if err != nil {
 		return "", err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	idle := newIdleTimer(cancel, s.timeout)
-	defer idle.stop()
-	body := &checkedFile{file: file, check: check, idle: idle}
-	_, err = s.playback.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:        aws.String(s.dashBucket),
-		Key:           aws.String(key),
-		Body:          body,
-		ContentLength: aws.Int64(info.Size()),
-		ContentType:   aws.String(contentType(name)),
-	}, s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware))
-	if checkErr := body.checkErr(); checkErr != nil {
-		return "", checkErr
+	size := info.Size()
+	minimumTTL := s.timeout
+	if size >= uploadPartSize {
+		minimumTTL = uploadCredentialRefreshWindow
+	}
+	ensureCredentials := func() error { return s.refreshPlaybackCredentials(refresh, minimumTTL) }
+	switch {
+	case size > maxUploadSize:
+		return "", failure("output_too_large", false)
+	case size >= uploadPartSize:
+		err = s.uploadMultipart(job, key, contentType(name), file, size, check, ensureCredentials)
+	default:
+		err = s.putObject(key, contentType(name), file, size, check, ensureCredentials)
 	}
 	if err != nil {
-		return "", storageFailure(err, false)
+		var operationErr *smithy.OperationError
+		if errors.As(err, &operationErr) {
+			return "", storageFailure(err, false)
+		}
+		return "", err
 	}
 	return key, nil
 }
 
 // Upload uploads names from output in order and returns their object keys.
-func (s *Storage) Upload(job api.Job, output string, names []string, check func() error) ([]string, error) {
+func (s *Storage) Upload(job api.Job, output string, names []string, check func() error, refresh func() (*api.LeaseCredentials, error)) ([]string, error) {
 	keys := make([]string, 0, len(names))
 	for _, name := range names {
 		if err := check(); err != nil {
 			return nil, err
 		}
-		key, err := s.uploadOne(job, output, name, check)
+		key, err := s.uploadOne(job, output, name, check, refresh)
 		if err != nil {
 			return nil, err
 		}

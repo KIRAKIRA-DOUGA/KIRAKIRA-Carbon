@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Operator helper for the Carbon GPU cluster container groups (one single-replica group per tier).
+# Operator helper for the Carbon GPU cluster container groups (540p + 720p shared, 1080p separate).
 # Reads CARBON_CLUSTER_API_URL / CARBON_CLUSTER_API_KEY_HEADER / CARBON_CLUSTER_API_KEY / CARBON_CLUSTER_PROJECT
 # (same names as Rosales) from the environment or from -EnvFile. Worker settings come from -WorkerEnvFile and
 # are set as container environment variables; they are never printed.
@@ -8,6 +8,7 @@
 #   ./scripts/cluster.ps1 -Action availability                 # live availability for those classes
 #   ./scripts/cluster.ps1 -Action create -Image <ref> -WorkerEnvFile worker.env   # creates STOPPED groups
 #   ./scripts/cluster.ps1 -Action status | stop | delete
+#   ./scripts/cluster.ps1 -Action stop -Groups 540p,720p   # target the legacy groups explicitly
 param(
 	[ValidateSet('classes', 'availability', 'create', 'update', 'status', 'stop', 'delete')]
 	[string]$Action = 'status',
@@ -20,9 +21,12 @@ param(
 	[double]$MaxPrice = 0.10,
 	# GPU classes the container groups may run on (exact class names from the cluster API).
 	[string[]]$Gpus = @('RTX 5060 (8 GB)', 'RTX 4060 (8 GB)'),
-	[string[]]$Tiers = @('540p', '720p', '1080p')
+	[Alias('Tiers')]
+	[ValidateSet('540p-720p', '1080p', '540p', '720p')]
+	[string[]]$Groups = @('540p-720p', '1080p')
 )
 $ErrorActionPreference = 'Stop'
+$groupTiers = @{ '540p-720p' = '540p,720p'; '1080p' = '1080p' }
 
 function Read-EnvFile([string]$path) {
 	$values = @{}
@@ -64,6 +68,9 @@ switch ($Action) {
 	}
 	{ $_ -in 'create', 'update' } {
 		if (-not $Image) { throw '-Image is required' }
+		foreach ($suffix in $Groups) {
+			if (-not $groupTiers.ContainsKey($suffix)) { throw "Legacy group $suffix can only be queried, stopped or deleted" }
+		}
 		$worker = Read-EnvFile $WorkerEnvFile
 		foreach ($name in 'ROSALES_BASE_URL', 'ROSALES_WORKER_TOKEN', 'R2_ENDPOINT_URL', 'R2_SOURCE_BUCKET', 'R2_DASH_BUCKET') {
 			if (-not $worker[$name]) { throw "$name missing from -WorkerEnvFile" }
@@ -72,11 +79,13 @@ switch ($Action) {
 			if ($name -match '^R2_(SOURCE|PLAYBACK)_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)$|^CARBON_CLUSTER_') { throw "$name must not be given to GPU workers" }
 		}
 		$ids = @(Av1Classes | ForEach-Object id)
-		foreach ($tier in $Tiers) {
+		foreach ($suffix in $Groups) {
 			$environment = [ordered]@{}
-			foreach ($name in $worker.Keys) { $environment[$name] = $worker[$name] }
-			$environment['CARBON_TIER'] = $tier
-			$environment['CARBON_MAX_JOBS'] = '1'
+			foreach ($name in $worker.Keys) {
+				if ($name -ne 'CARBON_MAX_JOBS') { $environment[$name] = $worker[$name] }
+			}
+			$environment['CARBON_TIER'] = $groupTiers[$suffix]
+			$environment['CARBON_IDLE_POLL_SECONDS'] = '5'
 			$environment['CARBON_VIDEO_ENCODER'] = 'av1_nvenc'
 			$environment['CARBON_REQUIRE_NVENC'] = 'true'
 			$environment['CARBON_R2_CREDENTIALS'] = 'rosales'
@@ -93,7 +102,7 @@ switch ($Action) {
 			}
 			# No startup/liveness probe: Carbon serves no traffic, and the entrypoint already runs a real
 			# NVENC encode before claiming. A failed check exits 3, so the cluster restarts or moves the instance.
-			$name = "$Prefix-$tier"
+			$name = "$Prefix-$suffix"
 			if ($Action -eq 'create') {
 				$body = [ordered]@{
 					name = $name; display_name = $name; container = $container; replicas = 1
@@ -107,6 +116,8 @@ switch ($Action) {
 				} finally { Remove-Item $bodyFile }
 				if ($status -ne '201') { throw "create $name failed: HTTP $status" }
 			} else {
+				# JSON Merge Patch removes a legacy environment key only when it is explicitly null.
+				$environment['CARBON_MAX_JOBS'] = $null
 				$body = [ordered]@{ container = $container; replicas = 1 } | ConvertTo-Json -Depth 8
 				$null = Invoke-RestMethod -Method Patch -Headers $headers -ContentType 'application/merge-patch+json' -Body $body "$groupsUrl/$name"
 			}
@@ -114,8 +125,8 @@ switch ($Action) {
 		}
 	}
 	'status' {
-		foreach ($tier in $Tiers) {
-			$name = "$Prefix-$tier"
+		foreach ($suffix in $Groups) {
+			$name = "$Prefix-$suffix"
 			try {
 				$group = Invoke-RestMethod -Headers $headers "$groupsUrl/$name"
 				$instances = (Invoke-RestMethod -Headers $headers "$groupsUrl/$name/instances").instances
@@ -125,15 +136,15 @@ switch ($Action) {
 		}
 	}
 	'stop' {
-		foreach ($tier in $Tiers) {
-			try { $null = Invoke-RestMethod -Method Post -Headers $headers "$groupsUrl/$Prefix-$tier/stop"; "stopped $Prefix-$tier" }
-			catch { "$Prefix-${tier}: $($_.Exception.Message)" }
+		foreach ($suffix in $Groups) {
+			try { $null = Invoke-RestMethod -Method Post -Headers $headers "$groupsUrl/$Prefix-$suffix/stop"; "stopped $Prefix-$suffix" }
+			catch { "$Prefix-${suffix}: $($_.Exception.Message)" }
 		}
 	}
 	'delete' {
-		foreach ($tier in $Tiers) {
-			try { $null = Invoke-RestMethod -Method Delete -Headers $headers "$groupsUrl/$Prefix-$tier"; "deleted $Prefix-$tier" }
-			catch { "$Prefix-${tier}: $($_.Exception.Message)" }
+		foreach ($suffix in $Groups) {
+			try { $null = Invoke-RestMethod -Method Delete -Headers $headers "$groupsUrl/$Prefix-$suffix"; "deleted $Prefix-$suffix" }
+			catch { "$Prefix-${suffix}: $($_.Exception.Message)" }
 		}
 	}
 }

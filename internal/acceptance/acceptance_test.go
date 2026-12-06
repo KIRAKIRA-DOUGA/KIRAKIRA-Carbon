@@ -235,6 +235,8 @@ func (s *suite) worker(jobsURL, s3URL, name string, overrides map[string]string)
 		"CARBON_MAX_JOB_SECONDS":        "90",
 		"CARBON_MAX_JOBS":               "",
 		"CARBON_TIER":                   "",
+		"CARBON_IDLE_POLL_SECONDS":      "0",
+		"CARBON_SKIP_STARTUP_PROBE":     "false",
 		"CARBON_RENEW_SECONDS":          "0.2",
 		"CARBON_HTTP_TIMEOUT_SECONDS":   "5",
 	}
@@ -933,8 +935,11 @@ func TestRealDashAudioSilentHighTiersAndReportRetry(t *testing.T) {
 		}
 		downloaded = append(downloaded, d.Key)
 	}
-	if !sortedEqual(downloaded, storage.SourceKeys()) {
-		t.Errorf("downloads = %v, want each source once %v", downloaded, storage.SourceKeys())
+	// 540p jobs go first even when a higher tier matches the cached source. The high source is
+	// then reused for its other tiers, while the skipped audio source needs a second download.
+	wantDownloads := []string{"source/upload-a", silentKey, "source/upload-c", "source/upload-a"}
+	if !slices.Equal(downloaded, wantDownloads) {
+		t.Errorf("downloads = %v, want %v", downloaded, wantDownloads)
 	}
 }
 
@@ -1219,4 +1224,27 @@ func TestShutdownSignalStopsClaimingAndCleansCurrentJob(t *testing.T) {
 	if ids := claimedIDs(queue.Events()); !slices.Equal(ids, []string{"one"}) {
 		t.Errorf("claimed = %v, want [one]", ids)
 	}
+	if count(queue.Events(), "released") != 1 || queue.AttemptCount("one") != 0 {
+		t.Errorf("current job was not released without counting an attempt: %v", queue.Events())
+	}
+}
+
+func TestShutdownSignalInterruptsIdlePoll(t *testing.T) {
+	s := newSuite(t)
+	claimed := make(chan struct{}, 1)
+	jobsURL, _ := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+		claimed <- struct{}{}
+	}))
+	s3URL, _ := serve(t, testsupport.NewS3Fixture().Handler())
+	w := s.worker(jobsURL, s3URL, "", map[string]string{"CARBON_IDLE_POLL_SECONDS": "60"})
+	select {
+	case <-claimed:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("no claim request\n%s", w.Log())
+	}
+	if err := sendShutdownSignal(w.cmd.Process); err != nil {
+		t.Fatalf("sending shutdown signal: %v", err)
+	}
+	w.expectExit(0, 5*time.Second)
 }

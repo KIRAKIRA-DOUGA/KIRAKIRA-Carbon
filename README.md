@@ -20,7 +20,7 @@ flowchart LR
     Browser["前端投稿"] -->|"分片直传原片"| Source["对象存储 原片桶 (source/)"]
     Rosales["KIRAKIRA-Rosales"] -->|"按档位调度"| GPU["GPU 集群（Carbon 压制服务）"]
     GPU -->|"下载原片"| Source
-    GPU -->|"claim / renew / result"| Rosales
+    GPU -->|"claim / renew / release / result"| Rosales
     GPU -->|"上传分档 MPD 与单文件媒体"| Dash["对象存储 DASH 桶 (dash/)"]
     Rosales -->|"合并主 MPD 与签名"| CDN["CDN"]
     CDN -->|"回源读取"| Dash
@@ -28,8 +28,8 @@ flowchart LR
 
 Carbon 从原片桶下载视频，按 `540p`、`720p`、`1080p` 档位压制单文件 AV1 DASH 视频（`540p` 附带 Opus 音轨）并上传回 DASH 桶。默认支持 NVIDIA GPU 硬件编码（`av1_nvenc`）与 CPU 编码（`libsvtav1`）。
 
-* 连续领取模式下会复用同源原片缓存，队列为空时退出。
-* 由调度器按档位拉起 GPU 节点时，可通过 `CARBON_MAX_JOBS=1` 让进程跑完单任务后退出。
+* 连续领取模式下会复用同源原片缓存。命令行默认在队列为空时退出。
+* GPU 部署使用 `540p,720p` 和 `1080p` 两个容器组。空闲时每 5 秒尝试领取任务，由 Rosales 停止空闲容器组。
 
 ## 开发
 

@@ -4,7 +4,9 @@ package config
 
 import (
 	"errors"
+	"slices"
 	"testing"
+	"time"
 )
 
 func TestJobLimit(t *testing.T) {
@@ -24,16 +26,36 @@ func TestJobLimit(t *testing.T) {
 	}
 }
 
-func TestWorkerTier(t *testing.T) {
-	for value, expected := range map[string]string{"": "", "540p": "540p"} {
+func TestWorkerTiers(t *testing.T) {
+	for value, expected := range map[string][]string{
+		"": nil, "540p": {"540p"}, "720p, 540p,720p": {"720p", "540p"},
+	} {
 		t.Setenv("CARBON_TIER", value)
-		if got, err := WorkerTier(); err != nil || got != expected {
-			t.Errorf("%q: got %q, %v", value, got, err)
+		if got, err := WorkerTiers(); err != nil || !slices.Equal(got, expected) {
+			t.Errorf("%q: got %v, %v", value, got, err)
 		}
 	}
-	t.Setenv("CARBON_TIER", "unknown")
-	if _, err := WorkerTier(); err == nil {
-		t.Fatal("unknown tier accepted")
+	for _, value := range []string{"unknown", "540p,480p", "540p,", ","} {
+		t.Setenv("CARBON_TIER", value)
+		if _, err := WorkerTiers(); err == nil {
+			t.Errorf("invalid tiers %q accepted", value)
+		}
+	}
+}
+
+func TestIdlePollInterval(t *testing.T) {
+	const name = "CARBON_IDLE_POLL_SECONDS"
+	for value, expected := range map[string]time.Duration{"": 0, "0": 0, "5": 5 * time.Second, "0.5": 500 * time.Millisecond} {
+		t.Setenv(name, value)
+		if got, err := idlePollInterval(); err != nil || got != expected {
+			t.Errorf("%q: got %v, %v", value, got, err)
+		}
+	}
+	for _, value := range []string{"-1", "NaN", "Inf", "invalid"} {
+		t.Setenv(name, value)
+		if _, err := idlePollInterval(); err == nil {
+			t.Errorf("invalid idle polling interval %q accepted", value)
+		}
 	}
 }
 
@@ -107,16 +129,17 @@ func TestEncoderAndCredentialSettings(t *testing.T) {
 	t.Setenv("CARBON_VIDEO_ENCODER", "av1_nvenc")
 	t.Setenv("CARBON_NVENC_PROFILE", "")
 	t.Setenv("CARBON_REQUIRE_NVENC", "true")
+	t.Setenv("CARBON_SKIP_STARTUP_PROBE", "true")
 	settings, err := FromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !settings.RosalesCredentials || !settings.RequireNVENC || settings.Video.Encoder != "av1_nvenc" || settings.Video.NVENCProfile != "balanced" {
+	if !settings.RosalesCredentials || !settings.RequireNVENC || !settings.SkipStartupProbe || settings.Video.Encoder != "av1_nvenc" || settings.Video.NVENCProfile != "balanced" {
 		t.Fatalf("settings %+v", settings)
 	}
 	for name, value := range map[string]string{
 		"CARBON_VIDEO_ENCODER": "hevc_nvenc", "CARBON_NVENC_PROFILE": "turbo",
-		"CARBON_REQUIRE_NVENC": "yes", "CARBON_R2_CREDENTIALS": "sts",
+		"CARBON_REQUIRE_NVENC": "yes", "CARBON_SKIP_STARTUP_PROBE": "yes", "CARBON_R2_CREDENTIALS": "sts",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)

@@ -26,8 +26,7 @@ import (
 	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/media"
 )
 
-// Route is the Job API path prefix; actions are appended as /claim, /renew
-// and /result.
+// Route is the Job API path prefix.
 const Route = "/video/asset/carbon/jobs"
 
 // fixtureFields is the exact key set of a job fixture.
@@ -366,7 +365,7 @@ func (q *JobQueue) Dispatch(action string, rawBody any, tier *string) (int, any)
 		return 204, nil
 	}
 	lease := q.leases[jobID]
-	if lease == nil || leaseID != lease["leaseId"] || lease["leaseUntil"].(int64) <= now {
+	if lease == nil || leaseID != lease["leaseId"] || (action != "release" && lease["leaseUntil"].(int64) <= now) {
 		q.recordLocked(Event{Kind: action + "_rejected", JobID: jobID, LeaseID: leaseID})
 		return 409, errorBody("stale_lease")
 	}
@@ -385,6 +384,15 @@ func (q *JobQueue) Dispatch(action string, rawBody any, tier *string) (int, any)
 		q.recordLocked(Event{Kind: "renewed", JobID: jobID, LeaseID: leaseID})
 		return 200, map[string]any{"leaseUntil": lease["leaseUntil"]}
 	}
+	if action == "release" {
+		if !hasExactKeys(body, "jobId", "leaseId") {
+			return 400, errorBody("invalid_request")
+		}
+		delete(q.leases, jobID)
+		q.attempts[jobID]--
+		q.recordLocked(Event{Kind: "released", JobID: jobID, LeaseID: leaseID})
+		return 204, nil
+	}
 	return q.resultLocked(body, lease, now)
 }
 
@@ -394,24 +402,31 @@ func (q *JobQueue) claimLocked(body map[string]any, now int64, tier *string) (in
 	if len(body) > 1 || (len(body) == 1 && !hasPreferred) || (hasPreferred && !isString) {
 		return 400, errorBody("invalid_request")
 	}
-	if tier != nil && !media.IsTier(*tier) {
-		return 400, errorBody("invalid_request")
+	tiers := []string{media.BaseTier, "720p", "1080p"}
+	if tier != nil {
+		tiers = strings.Split(*tier, ",")
+		for _, candidate := range tiers {
+			if !media.IsTier(candidate) {
+				return 400, errorBody("invalid_request")
+			}
+		}
 	}
 	candidates := slices.Clone(q.order)
-	if preferred != "" {
-		slices.SortStableFunc(candidates, func(a, b string) int {
-			rank := func(id string) int {
-				if q.jobs[id]["sourceKey"] != preferred {
-					return 1
-				}
-				return 0
-			}
-			return rank(a) - rank(b)
-		})
+	rank := func(id string) int {
+		job := q.jobs[id]
+		jobTier := job["tier"].(string)
+		if jobTier == media.BaseTier {
+			return 0
+		}
+		if preferred != "" && job["sourceKey"] == preferred {
+			return 1
+		}
+		return 2 + slices.Index(tiers, jobTier)
 	}
+	slices.SortStableFunc(candidates, func(a, b string) int { return rank(a) - rank(b) })
 	for _, jobID := range candidates {
 		job := q.jobs[jobID]
-		if tier != nil && job["tier"] != *tier {
+		if !slices.Contains(tiers, job["tier"].(string)) {
 			continue
 		}
 		if q.done[jobID] || q.queuedAfter[jobID] > now {
@@ -576,11 +591,12 @@ func DecodeJSON(data []byte) (any, error) {
 	return value, nil
 }
 
-// Handler returns the HTTP handler serving Route/{claim,renew,result}.
+// Handler returns the HTTP handler serving the job API.
 func (q *JobQueue) Handler() http.Handler {
 	actions := map[string]string{
 		Route + "/claim":       "claim",
 		Route + "/renew":       "renew",
+		Route + "/release":     "release",
 		Route + "/result":      "result",
 		Route + "/credentials": "credentials",
 	}

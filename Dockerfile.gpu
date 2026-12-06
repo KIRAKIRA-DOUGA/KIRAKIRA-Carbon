@@ -40,7 +40,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     CARBON_NVENC_PROFILE=balanced \
     CARBON_REQUIRE_NVENC=true \
     CARBON_R2_CREDENTIALS=rosales \
-    CARBON_MAX_JOBS=1
+    CARBON_IDLE_POLL_SECONDS=5
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
