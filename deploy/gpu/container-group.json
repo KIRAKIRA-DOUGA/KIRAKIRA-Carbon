@@ -1,5 +1,5 @@
 {
-  "_comment": "Container group body for the GPU cluster API: POST <CARBON_CLUSTER_API_URL>/projects/<project>/containers with the API key header. One group per tier: replace 540p in name and CARBON_TIER. Create with autostart_policy=false; Rosales only calls /start and /stop. scripts/cluster.ps1 -Action create builds exactly this body and fills gpu_classes from GET <CARBON_CLUSTER_API_URL>/gpu-classes (RTX 40/50 only, av1_nvenc).",
+  "_comment": "Container group body for the GPU cluster API: POST <CARBON_CLUSTER_API_URL>/projects/<project>/containers with the API key header. One group per tier: replace 540p in name and CARBON_TIER. Create with autostart_policy=false; Rosales only calls /start and /stop. scripts/cluster.ps1 -Action create builds exactly this body and fills gpu_classes from GET <CARBON_CLUSTER_API_URL>/gpu-classes (default: RTX 5060 and RTX 4060, both support av1_nvenc; override with -Gpus).",
   "name": "kirakira-carbon-540p",
   "display_name": "kirakira-carbon-540p",
   "replicas": 1,
@@ -12,7 +12,7 @@
       "cpu": 4,
       "memory": 8192,
       "storage_amount": 53687091200,
-      "gpu_classes": ["<uuid of RTX 4060 (8 GB)>", "<uuid of RTX 5060 (8 GB)>", "<other RTX 40/50 class uuids>"]
+      "gpu_classes": ["<uuid of RTX 5060 (8 GB)>", "<uuid of RTX 4060 (8 GB)>"]
     },
     "environment_variables": {
       "ROSALES_BASE_URL": "https://rosales.example.org",

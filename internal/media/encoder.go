@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -55,6 +56,8 @@ type VideoEncoding struct {
 	Encoder string
 	// NVENCProfile names an entry of NVENCProfiles; empty means DefaultNVENCProfile.
 	NVENCProfile string
+	// cpuDecode forces the CPU decode and scale path (used to retry a failed hardware decode).
+	cpuDecode bool
 }
 
 func (v VideoEncoding) encoder() string {
@@ -70,6 +73,37 @@ func (v VideoEncoding) pixelFormat() string {
 		return "p010le"
 	}
 	return "yuv420p10le"
+}
+
+// nvdecCodecs are source codecs that NVDEC on RTX 40 / 50 GPUs decodes in hardware (8- and 10-bit 4:2:0).
+var nvdecCodecs = map[string]bool{"h264": true, "hevc": true, "vp9": true, "av1": true, "vp8": true, "mpeg2video": true}
+
+// supportedHWPixelFormats are source pixel formats NVDEC can output as CUDA frames for scale_cuda.
+var supportedHWPixelFormats = map[string]bool{"yuv420p": true, "yuvj420p": true, "yuv420p10le": true, "nv12": true, "p010le": true}
+
+// HardwareDecode reports whether the source is decoded and scaled on the GPU. Only the NVENC encoder uses it;
+// anything else (4:2:2 / 4:4:4 sources, uncommon codecs) keeps the CPU decode and scale path.
+func (v VideoEncoding) HardwareDecode(video Stream) bool {
+	return !v.cpuDecode && v.encoder() == EncoderNVENCAV1 && nvdecCodecs[strings.ToLower(video.CodecName)] &&
+		supportedHWPixelFormats[strings.ToLower(video.PixFmt)]
+}
+
+// inputArgs are decoder options placed before -i.
+func (v VideoEncoding) inputArgs(video Stream) []string {
+	if v.HardwareDecode(video) {
+		// Keep decoded frames in GPU memory so scale_cuda and NVENC never copy them through the CPU.
+		return []string{"-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-extra_hw_frames", "8"}
+	}
+	return nil
+}
+
+// scaleFilter returns the scaler for the computed output size expressions. Scaling happens before the
+// fps filter in both paths, so the SAR correction, even-dimension rounding and frame-rate cap are identical.
+func (v VideoEncoding) scaleFilter(video Stream, width, height string) string {
+	if v.HardwareDecode(video) {
+		return fmt.Sprintf("scale_cuda=w=%s:h=%s:format=p010le:interp_algo=lanczos", width, height)
+	}
+	return fmt.Sprintf("scale=%s:%s", width, height)
 }
 
 // VideoEncoderArgs returns the FFmpeg output options of the video stream for one tier.
@@ -104,6 +138,8 @@ func VideoEncoderArgs(encoding VideoEncoding, profile TierProfile, maxrateKbps, 
 			// The tier peak bitrate still bounds VBR; a two-second VBV keeps short spikes legal.
 			"-maxrate:v:0", fmt.Sprintf("%dk", maxrateKbps), "-bufsize:v:0", fmt.Sprintf("%dk", 2*maxrateKbps),
 			"-spatial-aq", "1", "-rc-lookahead", "32",
+			// Two-pass rate control with a quarter-resolution first pass: better bit allocation at a small speed cost.
+			"-multipass", "qres",
 		}
 		args = append(args, keyframes...)
 		// Forced keyframes must be IDR so every six-second DASH segment starts independently.

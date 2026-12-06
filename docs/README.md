@@ -100,7 +100,8 @@ go run ./cmd/carbon
 ### 1. 编码与分档规则
 
 * **编码格式**：视频统一输出 AV1（10 bit 4:2:0，6 秒关键帧与 DASH 分片）。GPU 集群使用 `av1_nvenc`（`p010le`，强制关键帧为 IDR），CPU 环境使用 `libsvtav1`（`yuv420p10le`）；两者生成的 MPD 均为 `av01`，下游合并与播放链路一致。仅基础档 `540p` 在源片有音轨时压制 `libopus`（48 kHz）。
-* **NVENC 参数**：集中定义在 [`internal/media/encoder.go`](../internal/media/encoder.go)。使用 `av1_nvenc -tune hq -rc vbr -b:v 0`，沿用下表的峰值码率与帧率上限，VBV 设为 2 倍峰值码率并开启 spatial AQ 与 32 帧 lookahead。基准 CQ 为 `1080p` 30 / `720p` 32 / `540p` 33，档位偏移分别为 `fast`（`p4`，+2）、`balanced`（`p5`，0）、`quality`（`p6`，−2）。
+* **NVENC 参数**：集中定义在 [`internal/media/encoder.go`](../internal/media/encoder.go)。使用 `av1_nvenc -tune hq -rc vbr -b:v 0`，沿用下表的峰值码率与帧率上限，VBV 设为 2 倍峰值码率并开启 spatial AQ 与 32 帧 lookahead。基准 CQ 为 `1080p` 30 / `720p` 32 / `540p` 33，档位偏移分别为 `fast`（`p4`，+2）、`balanced`（`p5`，0）、`quality`（`p6`，−2）。启用 `-multipass qres`（首遍四分之一分辨率的两遍码控）。
+* **GPU 解码与缩放**：使用 `av1_nvenc` 时，H.264 / HEVC / VP9 / AV1 / VP8 / MPEG-2 的 4:2:0（8 / 10 bit）源片走 NVDEC 硬件解码，并在显存内用 `scale_cuda`（lanczos，输出 `p010le`）缩放后直接送入 NVENC，不经过 CPU 拷贝；SAR 校正、偶数尺寸与帧率上限与 CPU 路径完全一致。其他源（4:2:2 / 4:4:4、ProRes、MPEG-4 等）继续使用 CPU 解码与缩放；硬件解码失败时自动用 CPU 解码重试一次。
 * **尺寸计算**：先用有效 SAR（`N:D`，缺失或无效按 `1:1`）算出显示宽度，取显示短边：
   * 源短边 ≥ 档位目标：缩放到档位目标（最高 `1080`）。
   * 源短边 < 档位目标：`540p` 直接保留源尺寸；`720p` / `1080p` 仅当 `源短边 ≥ 下一档目标 × 1.15` 时保留源尺寸，否则回报 `skipped`。
@@ -112,7 +113,7 @@ go run ./cmd/carbon
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `1080p` | 1080 | 30 | 4000 / 6000 | 6 | 60 | 48 |
 | `720p` | 720 | 32 | 2000 / 3000 | 6 | 60 | 48 |
-| `540p` | 540 | 33 | 1200 / 1500 | 6 | 30 | 50 |
+| `540p` | 540 | 33 | 1200 / 1500 | 6 | 29.97（`30000/1001`） | 50 |
 
 <details>
 <summary>常见分辨率选档示例</summary>

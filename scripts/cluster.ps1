@@ -18,6 +18,8 @@ param(
 	[string]$Priority = 'batch',
 	# Skip GPU classes whose live price at -Priority exceeds this (USD/hour).
 	[double]$MaxPrice = 0.10,
+	# GPU classes the container groups may run on (exact class names from the cluster API).
+	[string[]]$Gpus = @('RTX 5060 (8 GB)', 'RTX 4060 (8 GB)'),
 	[string[]]$Tiers = @('540p', '720p', '1080p')
 )
 $ErrorActionPreference = 'Stop'
@@ -46,6 +48,7 @@ $groupsUrl = "$orgUrl/projects/$project/containers"
 function Av1Classes {
 	(Invoke-RestMethod -Headers $headers "$orgUrl/gpu-classes").items |
 		Where-Object { $_.name -match '^RTX (40[5-9]0|50[5-9]0)' -and $_.name -notmatch 'Ada' } |
+		Where-Object { $Gpus -contains $_.name } |
 		Where-Object { [double](($_.prices | Where-Object priority -eq $Priority).price) -le $MaxPrice }
 }
 

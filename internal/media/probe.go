@@ -25,6 +25,7 @@ type Stream struct {
 	Index             int             `json:"index"`
 	CodecType         string          `json:"codec_type"`
 	CodecName         string          `json:"codec_name"`
+	PixFmt            string          `json:"pix_fmt"`
 	Width             json.Number     `json:"width"`
 	Height            json.Number     `json:"height"`
 	SampleAspectRatio string          `json:"sample_aspect_ratio"`

@@ -30,15 +30,16 @@ type TierProfile struct {
 	MaxrateKbps        int
 	HighFPSMaxrateKbps int
 	Preset             int
-	MaxFPS             int
-	MaxQP              int
+	// MaxFPS caps the output frame rate as a fraction, e.g. {30000, 1001} for 29.97 fps.
+	MaxFPS [2]int64
+	MaxQP  int
 }
 
 // TierProfiles lists every tier from highest to lowest quality.
 var TierProfiles = []TierProfile{
-	{"1080p", 1080, 30, 4000, 6000, 6, 60, 48},
-	{"720p", 720, 32, 2000, 3000, 6, 60, 48},
-	{"540p", 540, 33, 1200, 1500, 6, 30, 50},
+	{"1080p", 1080, 30, 4000, 6000, 6, [2]int64{60, 1}, 48},
+	{"720p", 720, 32, 2000, 3000, 6, [2]int64{60, 1}, 48},
+	{"540p", 540, 33, 1200, 1500, 6, [2]int64{30000, 1001}, 50},
 }
 
 func tierIndex(tier string) int {
@@ -52,6 +53,9 @@ func tierIndex(tier string) int {
 
 // IsTier reports whether tier names a supported tier.
 func IsTier(tier string) bool { return tierIndex(tier) >= 0 }
+
+// MaxFrameRate returns the output frame-rate cap of the tier.
+func (p TierProfile) MaxFrameRate() *big.Rat { return big.NewRat(p.MaxFPS[0], p.MaxFPS[1]) }
 
 // Profile returns the encoder settings of tier.
 func Profile(tier string) (TierProfile, bool) {

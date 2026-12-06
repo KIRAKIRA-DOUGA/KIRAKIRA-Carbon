@@ -103,17 +103,21 @@ func EncodeTier(source, output, tier string, options EncodeOptions) (Outcome, er
 	}
 
 	fps := sourceFPS
-	if limit := big.NewRat(int64(profile.MaxFPS), 1); fps.Cmp(limit) > 0 {
+	if limit := profile.MaxFrameRate(); fps.Cmp(limit) > 0 {
 		fps = limit
 	}
 	maxrate := ScaledMaxrate(profile, outShort, fps)
 	fpsFloat, _ := fps.Float64()
 	displayWidth := "iw*sar"
 	landscape := fmt.Sprintf("gte(%s,ih)", displayWidth)
+	outWidth := fmt.Sprintf("'if(%s,2*round(%d*%s/(2*ih)),%d)'", landscape, outShort, displayWidth, outShort)
+	outHeight := fmt.Sprintf("'if(%s,%d,2*round(%d*ih/(2*%s)))'", landscape, outShort, outShort, displayWidth)
 	scale := `setsar=sar=if(gt(sar\,0)\,sar\,1):max=65535,` +
-		fmt.Sprintf("scale='if(%s,2*round(%d*%s/(2*ih)),%d)':", landscape, outShort, displayWidth, outShort) +
-		fmt.Sprintf("'if(%s,%d,2*round(%d*ih/(2*%s)))',", landscape, outShort, outShort, displayWidth) +
-		fmt.Sprintf("setsar=1,fps=%s,format=%s", ratString(fps), options.Video.pixelFormat())
+		options.Video.scaleFilter(video, outWidth, outHeight) + "," +
+		fmt.Sprintf("setsar=1,fps=%s", ratString(fps))
+	if !options.Video.HardwareDecode(video) {
+		scale += ",format=" + options.Video.pixelFormat()
+	}
 	absoluteSource, err := filepath.Abs(source)
 	if err != nil {
 		return Outcome{}, err
@@ -124,6 +128,7 @@ func EncodeTier(source, output, tier string, options EncodeOptions) (Outcome, er
 		return Outcome{}, err
 	}
 	args := append([]string{"ffmpeg", "-nostdin", "-v", "warning"}, Input...)
+	args = append(args, options.Video.inputArgs(video)...)
 	args = append(args,
 		"-i", absoluteSource,
 		"-map", fmt.Sprintf("0:%d", video.Index), "-filter:v:0", scale,
@@ -176,6 +181,16 @@ func EncodeTier(source, output, tier string, options EncodeOptions) (Outcome, er
 		// A hardware encoder that fails to open is a node problem, not a bad source.
 		if options.Video.encoder() == EncoderNVENCAV1 && nvencOpenFailure(diagnostics) {
 			return Outcome{}, &EncoderUnavailable{"av1_nvenc failed to initialize"}
+		}
+		if options.Video.HardwareDecode(video) {
+			// NVDEC rejects some streams that the software decoder handles (odd profiles, damaged
+			// bitstreams). Retry once with CPU decoding before declaring the source invalid.
+			if err := os.RemoveAll(absoluteOutput); err != nil {
+				return Outcome{}, err
+			}
+			retry := options
+			retry.Video.cpuDecode = true
+			return EncodeTier(source, output, tier, retry)
 		}
 		return Outcome{}, invalidVideo("FFmpeg failed to encode the source")
 	}

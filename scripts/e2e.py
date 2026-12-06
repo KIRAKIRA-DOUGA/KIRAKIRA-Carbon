@@ -84,6 +84,25 @@ class Cluster:
                                          headers={self.header: self.key})
         urllib.request.urlopen(request, timeout=30).close()
 
+    def prices(self, priority: str) -> dict[str, float]:
+        """Live USD/h price of every GPU class name at priority, read on the test day."""
+        return {item["name"]: float(p["price"]) for item in self.get(f"{self.org}/gpu-classes")["items"]
+                for p in item["prices"] if p["priority"] == priority}
+
+    def logs(self, tier: str, start: float, end: float) -> list[dict]:
+        """Container stdout and instance events of one tier between start and end (Unix seconds)."""
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        body = {
+            "query": f'resource.labels.container_group_name = "{self.prefix}-{tier}"',
+            "start_time": datetime.fromtimestamp(start - 60, timezone.utc).strftime(fmt),
+            "end_time": datetime.fromtimestamp(end + 60, timezone.utc).strftime(fmt),
+            "page_size": 100, "sort_order": "asc",
+        }
+        request = urllib.request.Request(f"{self.org}/log-entries", data=json.dumps(body).encode(), method="POST",
+                                         headers={self.header: self.key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read()).get("items", [])
+
     def price_range(self, tier: str, priority: str) -> tuple[float, float]:
         """Live price bounds (USD/h) of the GPU classes configured on the group, read on the test day."""
         configured = set(self.group(tier)["container"]["resources"]["gpu_classes"])
@@ -165,6 +184,32 @@ def verify_r2(r2, dash_bucket: str, jobs: list[dict], asset: dict) -> list[str]:
     return problems
 
 
+def stage_timings(entries: list[dict]) -> dict:
+    """Per-stage seconds from Carbon's structured logs, the GPU class and the instance lifecycle times."""
+    def at(entry):
+        return datetime.fromisoformat(entry["time"].replace("Z", "+00:00")).timestamp()
+    out: dict = {"stages": {}, "events": {}}
+    for entry in entries:
+        log = entry.get("json_log") or {}
+        if "gpu_class_name" in log:
+            out["gpu"] = log["gpu_class_name"]
+            event = log.get("message", "")
+            for name in ("Instance Allocated", "Instance Downloading", "Instance Starting", "Instance Running"):
+                if event == name:
+                    out["events"].setdefault(name, at(entry))
+            if event.startswith("Instance Exited"):
+                out["events"]["Instance Exited"] = at(entry)
+        stage, outcome = log.get("stage"), log.get("outcome")
+        if stage in ("download", "encode", "upload", "report", "credentials") and outcome in ("completed", "issued"):
+            out["stages"].setdefault(stage, 0.0)
+            out["stages"][stage] += float(log.get("elapsedMs", 0)) / 1000
+        if stage == "startup" and outcome == "encoder_ready":
+            out["stages"]["nvenc_probe"] = float(log.get("elapsedMs", 0)) / 1000
+        if stage == "job" and outcome in ("ready", "skipped", "failed"):
+            out["job_outcome"], out["job_seconds"] = outcome, float(log.get("elapsedMs", 0)) / 1000
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--video", required=True, type=Path)
@@ -193,7 +238,9 @@ def main() -> int:
     assert login.get("success"), login.get("message")
     started = time.time()
     asset_id = upload(frontend, args.video)
-    print(json.dumps({"step": "uploaded", "assetId": asset_id, "seconds": round(time.time() - started, 1)}), flush=True)
+    upload_seconds = round(time.time() - started, 1)
+    print(json.dumps({"step": "uploaded", "assetId": asset_id, "seconds": upload_seconds}), flush=True)
+    started = time.time()  # processing clock starts once the source is queued
 
     running_since: dict[str, float] = {}
     billable = {tier: 0.0 for tier in TIERS}
@@ -248,13 +295,30 @@ def main() -> int:
         if sigterm["staleLeaseCommitted"]:
             problems.append("interrupted lease committed the result")
 
+    finished = time.time()
+    prices = cluster.prices(args.priority)
     rows = []
     for job in jobs:
         tier = job["tier"]
         low, high = cluster.price_range(tier, args.priority)
         seconds = billable[tier]
         cost_low, cost_high = seconds / 3600 * low * args.usd_cny, seconds / 3600 * high * args.usd_cny
+        try:
+            timing = stage_timings(cluster.logs(tier, started, finished))
+        except Exception as error:  # log queries have a daily limit
+            timing = {"stages": {}, "events": {}, "error": type(error).__name__}
+        gpu_price = prices.get(timing.get("gpu", ""))
+        events = timing["events"]
         rows.append({
+            "gpu": timing.get("gpu"), "price_usd_hour": gpu_price,
+            "cost_cny": round(seconds / 3600 * gpu_price * args.usd_cny, 5) if gpu_price else None,
+            "cost_cny_per_source_minute": round(seconds / 3600 * gpu_price * args.usd_cny / (source_seconds / 60), 5) if gpu_price else None,
+            "queue_to_running_seconds": round(events["Instance Running"] - started, 1) if "Instance Running" in events else None,
+            "image_pull_seconds": round(events["Instance Starting"] - events["Instance Downloading"], 1)
+            if {"Instance Starting", "Instance Downloading"} <= events.keys() else None,
+            **{f"{name}_seconds": round(value, 1) for name, value in timing["stages"].items()},
+        })
+        rows[-1].update({
             "tier": tier, "state": job["state"], "attempts": job.get("attempts"),
             "source": f"{video_stream['width']}x{video_stream['height']}@{video_stream['avg_frame_rate']}",
             "output": json.dumps(job.get("output", {})),
@@ -268,7 +332,8 @@ def main() -> int:
         })
     final = {tier: cluster.group(tier)["current_state"]["status"] for tier in TIERS}
     instances = {tier: len(cluster.instances(tier)) for tier in TIERS}
-    result = {"assetId": asset_id, "assetState": asset.get("state"), "manifestRevision": asset.get("manifestRevision"),
+    result = {"assetId": asset_id, "browserUploadSeconds": upload_seconds,
+              "queuedToAllReadySeconds": round(finished - started, 1), "assetState": asset.get("state"), "manifestRevision": asset.get("manifestRevision"),
               "publishedManifestKey": asset.get("publishedManifestKey"), "rows": rows, "sigterm": sigterm,
               "leasesSeen": {k: len(v) for k, v in leases.items()}, "groupsAtEnd": final, "instancesAtEnd": instances,
               "problems": problems}
@@ -277,7 +342,7 @@ def main() -> int:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     (out / f"e2e-{stamp}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     with (out / f"e2e-{stamp}.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(file, fieldnames=sorted({key for row in rows for key in row}))
         writer.writeheader()
         writer.writerows(rows)
     print(json.dumps(result, indent=2))
