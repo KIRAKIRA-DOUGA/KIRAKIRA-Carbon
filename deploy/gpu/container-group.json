@@ -1,7 +1,7 @@
 {
-  "_comment": "Container group body for the GPU cluster API: POST <CARBON_CLUSTER_API_URL>/projects/<project>/containers with the API key header. Create a shared 540p-720p group and a separate 1080p group; for the latter, set the name suffix and CARBON_TIER to 1080p. Create with autostart_policy=false; Rosales calls /start and /stop. scripts/cluster.ps1 -Action create fills gpu_classes from GET <CARBON_CLUSTER_API_URL>/gpu-classes (default: RTX 5060 and RTX 4060, both support av1_nvenc; override with -Gpus).",
-  "name": "kirakira-carbon-540p-720p",
-  "display_name": "kirakira-carbon-540p-720p",
+  "_comment": "Container group body for the GPU cluster API: POST <CARBON_CLUSTER_API_URL>/projects/<project>/containers with the API key header. One group (kirakira-carbon) claims every tier, so CARBON_TIER is left unset. Create with autostart_policy=false; Rosales calls /start and /stop. scripts/cluster.ps1 -Action create fills gpu_classes from GET <CARBON_CLUSTER_API_URL>/gpu-classes (default: RTX 5060 and RTX 4060, both support av1_nvenc; override with -Gpus).",
+  "name": "kirakira-carbon",
+  "display_name": "kirakira-carbon",
   "replicas": 1,
   "restart_policy": "always",
   "autostart_policy": false,
@@ -24,7 +24,6 @@
       "CARBON_VIDEO_ENCODER": "av1_nvenc",
       "CARBON_NVENC_PROFILE": "balanced",
       "CARBON_REQUIRE_NVENC": "true",
-      "CARBON_TIER": "540p,720p",
       "CARBON_IDLE_POLL_SECONDS": "5",
       "CARBON_RENEW_SECONDS": "20",
       "CARBON_HTTP_TIMEOUT_SECONDS": "30",

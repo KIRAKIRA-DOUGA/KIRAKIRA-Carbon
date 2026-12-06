@@ -278,7 +278,7 @@ go run ./cmd/carbon
 
 ### 运行模型
 
-* GPU 集群使用 `540p-720p` 和 `1080p` 两个容器组，分别设置 `CARBON_TIER=540p,720p` 和 `CARBON_TIER=1080p`。两组都设置 `CARBON_IDLE_POLL_SECONDS=5`、`CARBON_VIDEO_ENCODER=av1_nvenc`、`CARBON_REQUIRE_NVENC=true` 与 `CARBON_R2_CREDENTIALS=rosales`。
+* GPU 集群使用单个容器组 `kirakira-carbon`（Rosales 的 `CARBON_CLUSTER_GROUP`），不设置 `CARBON_TIER`，同一节点按队列顺序领取 `540p`、`720p`、`1080p` 全部档位，避免某一档分配不到节点时其他档位也无法压制。该组设置 `CARBON_IDLE_POLL_SECONDS=5`、`CARBON_VIDEO_ENCODER=av1_nvenc`、`CARBON_REQUIRE_NVENC=true` 与 `CARBON_R2_CREDENTIALS=rosales`。
 * 容器镜像使用支持运行时加载宿主机 NVIDIA 驱动的 glibc FFmpeg 8.1 构建（见 [`Dockerfile.gpu`](../Dockerfile.gpu)），以非 root 用户 `10001` 运行，工作目录为 `/data/work`。
 * **硬件编码自检**。入口脚本调用 `check-nvenc.sh` 检查 `nvidia-smi`，用 `p5` 做 2 秒 `av1_nvenc` 编码。失败时以退出码 `3` 退出，通过后跳过 Go 侧探测。该自检固定使用 `p5`，实际压制使用 `CARBON_NVENC_PROFILE`。
 * **按需启停与抢占**。没有可领取任务或有效租约时，Rosales 停止相应的 GPU 容器组。收到 `SIGTERM` 时 Carbon 中止 FFmpeg、清理临时目录并尝试释放租约。释放失败时由 Rosales 在租约到期后处理。
