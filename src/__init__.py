@@ -1,1 +1,0 @@
-"""Carbon video transcoding worker."""
