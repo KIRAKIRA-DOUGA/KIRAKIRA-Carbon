@@ -6,7 +6,7 @@
 /carbon.exe
 /carbon-smoke
 /carbon-smoke.exe
-/scripts
+__pycache__/
 *.test
 *.test.exe
 
