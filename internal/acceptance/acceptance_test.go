@@ -650,15 +650,36 @@ func assertReady(t *testing.T, job, result map[string]any, storage *testsupport.
 		if !bytes.Contains(init, []byte(fourcc)) {
 			t.Errorf("%s init lacks %s", key, fourcc)
 		}
-		if video && o.multiSegment {
-			duration := requireInt(t, segmentList, "duration")
-			timescale := requireInt(t, segmentList, "timescale")
-			if duration != 6*timescale {
-				t.Errorf("SegmentList duration = %d, want 6*%d", duration, timescale)
+		entries := segmentList.findAll("SegmentURL")
+		if _, ok := segmentList.attr("duration"); ok {
+			t.Errorf("%s SegmentList keeps a nominal duration", key)
+		}
+		timeline := segmentList.find("SegmentTimeline")
+		if timeline == nil {
+			t.Fatalf("%s SegmentList lacks SegmentTimeline", key)
+		}
+		timescale := requireInt(t, segmentList, "timescale")
+		var durations []int
+		for _, s := range timeline.findAll("S") {
+			d := requireInt(t, s, "d")
+			repeat := 0
+			if _, ok := s.attr("r"); ok {
+				repeat = requireInt(t, s, "r")
+			}
+			for range repeat + 1 {
+				durations = append(durations, d)
+			}
+		}
+		if len(durations) != len(entries) {
+			t.Errorf("%s timeline has %d segments, ranges have %d", key, len(durations), len(entries))
+		}
+		if video && o.multiSegment && len(durations) > 0 {
+			// The first cut lands on the forced keyframe at six seconds.
+			if got := float64(durations[0]) / float64(timescale); got < 5.9 || got > 6.1 {
+				t.Errorf("first segment lasts %.3fs, want about 6s", got)
 			}
 		}
 		position := initEnd + 1
-		entries := segmentList.findAll("SegmentURL")
 		for _, entry := range entries {
 			start, end := parseRange(t, requireAttr(t, entry, "mediaRange"))
 			if start != position {

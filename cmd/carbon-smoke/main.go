@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,9 +112,9 @@ func run() error {
 			if min(width, height) != baseShort {
 				return fmt.Errorf("%s sample did not retain its short edge", tier)
 			}
-			duration, _ := strconv.Atoi(video.SegmentListAttr("duration", "0"))
-			timescale, _ := strconv.Atoi(video.SegmentListAttr("timescale", "1"))
-			if len(video.Segments) != 2 || duration != media.SegDuration*timescale {
+			durations := video.SegmentDurations()
+			if len(video.Segments) != 2 || len(durations) != 2 ||
+				math.Abs(durations[0]-media.SegDuration) > 0.1 {
 				return fmt.Errorf("7-second sample lacks the expected six-second cut")
 			}
 		}

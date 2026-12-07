@@ -16,6 +16,10 @@ import (
 const (
 	// SegDuration is the DASH segment length in seconds.
 	SegDuration = 6
+	// SegCutThreshold is the muxer -seg_duration. It sits slightly below SegDuration because a
+	// keyframe forced at n*6 s lands a fraction of a microsecond early at NTSC rates (29.97 fps);
+	// with exactly 6 the DASH muxer skips that cut and emits a 12-second segment.
+	SegCutThreshold = "5.9"
 	// HighFPSThreshold selects the high frame rate peak bitrate above this rate.
 	HighFPSThreshold = 32
 	// BaseTier is the lowest tier; it is always encoded and carries the audio track.

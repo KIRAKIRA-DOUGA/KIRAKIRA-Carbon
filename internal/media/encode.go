@@ -159,7 +159,7 @@ func EncodeTier(source, output, tier string, options EncodeOptions) (Outcome, er
 	manifestPath := filepath.Join(absoluteOutput, "manifest-"+tier+".mpd")
 	// One fragmented MP4 per Representation; the MPD addresses segments by byte range.
 	args = append(args,
-		"-f", "dash", "-adaptation_sets", sets, "-seg_duration", strconv.Itoa(SegDuration),
+		"-f", "dash", "-adaptation_sets", sets, "-seg_duration", SegCutThreshold,
 		"-use_template", "0", "-use_timeline", "0", "-dash_segment_type", "mp4",
 		"-single_file", "1", "-global_sidx", "1",
 		"-single_file_name", "media-"+tier+"-$RepresentationID$.mp4",
@@ -246,10 +246,21 @@ func validateOutput(manifestPath, output, tier string, hasAudio bool, check Chec
 		if err := check(); err != nil {
 			return nil, err
 		}
-		if err := VerifyMediaFile(filepath.Join(output, item.Filename), item); err != nil {
+		path := filepath.Join(output, item.Filename)
+		if err := VerifyMediaFile(path, item); err != nil {
+			return nil, missing(err)
+		}
+		// Replace FFmpeg's nominal SegmentList@duration with the real per-segment durations.
+		if err := applyFileTimeline(path, item); err != nil {
 			return nil, missing(err)
 		}
 		files = append(files, item.Filename)
+	}
+	SetMaxSegmentDuration(document.Root())
+	document.WriteSettings.CanonicalEndTags = false
+	normalized, err = document.WriteToBytes()
+	if err != nil {
+		return nil, err
 	}
 	if err := os.WriteFile(manifestPath, normalized, 0o600); err != nil {
 		return nil, err

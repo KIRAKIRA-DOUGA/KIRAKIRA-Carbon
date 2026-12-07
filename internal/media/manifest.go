@@ -216,7 +216,11 @@ func RepresentationFiles(root *etree.Element) ([]RepresentationFile, error) {
 				return nil, invalidOutput("invalid media file path")
 			}
 			names[filename] = true
-			if !positiveAttr(segmentList, "timescale", "1") || !positiveAttr(segmentList, "duration", "") {
+			timelineCount := timelineSegmentCount(segmentList)
+			_, hasDuration := attr(segmentList, "duration")
+			if !positiveAttr(segmentList, "timescale", "1") || timelineCount == -2 ||
+				(timelineCount == -1 && !positiveAttr(segmentList, "duration", "")) ||
+				(timelineCount >= 0 && hasDuration) {
 				return nil, invalidOutput("invalid segment duration")
 			}
 			initializations := dashChildren(segmentList, "Initialization")
@@ -260,6 +264,9 @@ func RepresentationFiles(root *etree.Element) ([]RepresentationFile, error) {
 			}
 			if len(segments) == 0 {
 				return nil, invalidOutput("missing media segments")
+			}
+			if timelineCount >= 0 && timelineCount != len(segments) {
+				return nil, invalidOutput("segment timeline does not match media ranges")
 			}
 			files = append(files, RepresentationFile{group, rep, segmentList, filename, initialization, segments})
 		}
