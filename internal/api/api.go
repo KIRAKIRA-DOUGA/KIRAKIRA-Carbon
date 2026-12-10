@@ -31,8 +31,10 @@ const (
 )
 
 var (
-	identifier  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
-	etagPattern = regexp.MustCompile(`^[\x21\x23-\x7e]{1,128}$`)
+	identifier       = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+	etagPattern      = regexp.MustCompile(`^[\x21\x23-\x7e]{1,128}$`)
+	cosBucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,49}-[0-9]{5,16}$`)
+	cosRegionPattern = regexp.MustCompile(`^[a-z]{2}-[a-z0-9]+(-[a-z0-9]+)*$`)
 )
 
 // Error is a Job API failure. Temporary errors may be retried.
@@ -208,10 +210,12 @@ func (job Job) LeaseFields() map[string]any {
 
 // Client talks to the Rosales Job API.
 type Client struct {
-	BaseURL string
-	Token   string
-	Tiers   []string
-	HTTP    *http.Client
+	// SupportsCOS allows Rosales to lease COS jobs to this worker.
+	SupportsCOS bool
+	BaseURL     string
+	Token       string
+	Tiers       []string
+	HTTP        *http.Client
 }
 
 // NewClient builds a client that never follows redirects and ignores proxy settings.
@@ -285,6 +289,9 @@ func (c *Client) post(ctx context.Context, action string, body map[string]any) (
 // Claim leases the next job, preferring sourceKey when it is not empty. It returns nil when the queue is empty.
 func (c *Client) Claim(sourceKey string) (*Job, error) {
 	body := map[string]any{}
+	if c.SupportsCOS {
+		body["cos"] = true
+	}
 	if sourceKey != "" {
 		body["sourceKey"] = sourceKey
 	}
@@ -332,7 +339,7 @@ func (c *Client) Release(ctx context.Context, job Job) error {
 	return nil
 }
 
-// TemporaryCredentials is one short-lived R2 credential scoped by Rosales to the current lease.
+// TemporaryCredentials is one short-lived object storage credential scoped to the current lease.
 type TemporaryCredentials struct {
 	AccessKeyID     string
 	SecretAccessKey string
@@ -348,6 +355,8 @@ func (c TemporaryCredentials) GoString() string { return c.String() }
 
 // LeaseCredentials holds the source read and DASH write credentials of one lease.
 type LeaseCredentials struct {
+	COSBucket string
+	COSRegion string
 	// Source may only read the job's sourceKey.
 	Source TemporaryCredentials
 	// Output may only write objects under the job's outputPrefix.
@@ -378,7 +387,7 @@ func parseTemporaryCredentials(raw json.RawMessage) (TemporaryCredentials, error
 	return credentials, nil
 }
 
-// Credentials requests short-lived R2 credentials for the job's lease. It returns nil when the lease is gone.
+// Credentials requests short-lived storage credentials for the job's lease. It returns nil when the lease is gone.
 func (c *Client) Credentials(job Job) (*LeaseCredentials, error) {
 	status, fields, err := c.post(context.Background(), "credentials", job.LeaseFields())
 	if err != nil {
@@ -391,7 +400,22 @@ func (c *Client) Credentials(job Job) (*LeaseCredentials, error) {
 		source, errSource := parseTemporaryCredentials(fields["source"])
 		output, errOutput := parseTemporaryCredentials(fields["output"])
 		if errSource == nil && errOutput == nil {
-			return &LeaseCredentials{Source: source, Output: output}, nil
+			credentials := &LeaseCredentials{Source: source, Output: output}
+			if fields["storageProvider"] == nil {
+				return credentials, nil
+			}
+			provider, providerErr := stringField(fields, "storageProvider")
+			if providerErr == nil && provider == "r2" {
+				return credentials, nil
+			}
+			bucket, bucketErr := stringField(fields, "bucket")
+			region, regionErr := stringField(fields, "region")
+			if providerErr == nil && provider == "cos" && bucketErr == nil && regionErr == nil &&
+				cosBucketPattern.MatchString(bucket) && cosRegionPattern.MatchString(region) {
+				credentials.COSBucket = bucket
+				credentials.COSRegion = region
+				return credentials, nil
+			}
 		}
 	}
 	return nil, &Error{Code: "invalid_credentials"}

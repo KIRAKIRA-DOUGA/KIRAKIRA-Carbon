@@ -57,9 +57,11 @@ type Settings struct {
 	RequireNVENC bool
 	// SkipStartupProbe skips the Go probe when the entrypoint has already checked NVENC.
 	SkipStartupProbe bool
-	// RosalesCredentials makes Carbon use short-lived R2 credentials issued by Rosales per lease
+	// RosalesCredentials makes Carbon use short-lived R2 or COS credentials issued by Rosales per lease
 	// instead of the long-lived R2_SOURCE_* / R2_PLAYBACK_* keys.
 	RosalesCredentials bool
+	// COSEndpointTemplate overrides the COS endpoint resolved from the lease region.
+	COSEndpointTemplate string
 	// MinDownloadRate is the slowest acceptable source download in bytes per second, measured after
 	// DownloadGrace. 0 disables the check.
 	MinDownloadRate int64
@@ -71,8 +73,9 @@ type Settings struct {
 
 // R2 credential modes for CARBON_R2_CREDENTIALS.
 const (
-	CredentialsStatic  = "static"
-	CredentialsRosales = "rosales"
+	CredentialsStatic          = "static"
+	CredentialsRosales         = "rosales"
+	defaultCOSEndpointTemplate = "https://cos.{region}.myqcloud.com"
 )
 
 func boolean(name string) (bool, error) {
@@ -212,6 +215,10 @@ func Endpoint(name string, localHTTP, allowPath bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return validateEndpoint(name, value, localHTTP, allowPath)
+}
+
+func validateEndpoint(name, value string, localHTTP, allowPath bool) (string, error) {
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.Opaque != "" {
 		return "", &Error{name}
@@ -237,6 +244,15 @@ func Endpoint(name string, localHTTP, allowPath bool) (string, error) {
 	return strings.TrimRight(value, "/"), nil
 }
 
+// COSEndpoint resolves the bucket-independent endpoint for a lease's validated region.
+func (s Settings) COSEndpoint(region string) string {
+	template := s.COSEndpointTemplate
+	if template == "" {
+		template = defaultCOSEndpointTemplate
+	}
+	return strings.ReplaceAll(template, "{region}", region)
+}
+
 func credentials(role string) (R2Credentials, error) {
 	access, err := Required("R2_" + role + "_ACCESS_KEY_ID")
 	if err != nil {
@@ -254,26 +270,19 @@ func FromEnv() (Settings, error) {
 	var s Settings
 	var err error
 	localHTTP := os.Getenv("CARBON_ALLOW_LOCAL_HTTP") == "true"
-	if s.R2SourceBucket, err = Required("R2_SOURCE_BUCKET"); err != nil {
-		return s, err
-	}
-	if s.R2DashBucket, err = Required("R2_DASH_BUCKET"); err != nil {
-		return s, err
-	}
-	if s.R2SourceBucket == s.R2DashBucket {
-		return s, &Error{"R2_SOURCE_BUCKET and R2_DASH_BUCKET must differ"}
-	}
 	if s.RosalesURL, err = Endpoint("ROSALES_BASE_URL", localHTTP, true); err != nil {
 		return s, err
 	}
 	if s.Token, err = Required("ROSALES_WORKER_TOKEN"); err != nil {
 		return s, err
 	}
-	if s.R2Endpoint, err = Endpoint("R2_ENDPOINT_URL", localHTTP, false); err != nil {
-		return s, err
-	}
+	const cosEndpointName = "CARBON_COS_ENDPOINT_TEMPLATE"
+	cosEndpoint := strings.TrimSpace(os.Getenv(cosEndpointName))
 	switch mode := strings.TrimSpace(os.Getenv("CARBON_R2_CREDENTIALS")); mode {
 	case "", CredentialsStatic:
+		if os.Getenv("VIDEO_UPLOAD_STORAGE_PROVIDER") == "cos" || cosEndpoint != "" {
+			return s, &Error{"COS requires CARBON_R2_CREDENTIALS=rosales"}
+		}
 		if s.Source, err = credentials("SOURCE"); err != nil {
 			return s, err
 		}
@@ -291,6 +300,31 @@ func FromEnv() (Settings, error) {
 		s.RosalesCredentials = true
 	default:
 		return s, &Error{"CARBON_R2_CREDENTIALS"}
+	}
+	if !s.RosalesCredentials || os.Getenv("R2_ENDPOINT_URL") != "" {
+		if s.R2Endpoint, err = Endpoint("R2_ENDPOINT_URL", localHTTP, false); err != nil {
+			return s, err
+		}
+	}
+	if !s.RosalesCredentials || os.Getenv("R2_SOURCE_BUCKET") != "" {
+		if s.R2SourceBucket, err = Required("R2_SOURCE_BUCKET"); err != nil {
+			return s, err
+		}
+	}
+	if !s.RosalesCredentials || os.Getenv("R2_DASH_BUCKET") != "" {
+		if s.R2DashBucket, err = Required("R2_DASH_BUCKET"); err != nil {
+			return s, err
+		}
+	}
+	if s.R2SourceBucket != "" && s.R2SourceBucket == s.R2DashBucket {
+		return s, &Error{"R2_SOURCE_BUCKET and R2_DASH_BUCKET must differ"}
+	}
+	if cosEndpoint != "" {
+		s.COSEndpointTemplate = cosEndpoint
+		if _, err := validateEndpoint(cosEndpointName, s.COSEndpoint("ap-singapore"), localHTTP, false); err != nil {
+			return s, err
+		}
+		s.COSEndpointTemplate = strings.TrimRight(cosEndpoint, "/")
 	}
 	if s.Video, err = videoEncoding(); err != nil {
 		return s, err

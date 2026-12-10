@@ -4,18 +4,110 @@ package worker
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/api"
 	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/config"
 	"github.com/KIRAKIRA-DOUGA/KIRAKIRA-Carbon/internal/testsupport"
 )
+
+type s3TestClient func(*http.Request) (*http.Response, error)
+
+func (f s3TestClient) Do(request *http.Request) (*http.Response, error) { return f(request) }
+
+const cosTestBucket = "carbon-cos-test-1234567890"
+const cosTestRegion = "ap-singapore"
+
+func TestCOSLeaseUsesSingleVirtualHostedBucket(t *testing.T) {
+	storage := NewStorage(config.Settings{RosalesCredentials: true})
+	lease, err := storage.forLease(&api.LeaseCredentials{
+		COSBucket: cosTestBucket,
+		COSRegion: cosTestRegion,
+		Source:    api.TemporaryCredentials{AccessKeyID: "read-key", SecretAccessKey: "test", SessionToken: "read-token"},
+		Output:    api.TemporaryCredentials{AccessKeyID: "write-key", SecretAccessKey: "test", SessionToken: "write-token"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := func(key, accessKey, token string) func(*s3.Options) {
+		return func(options *s3.Options) {
+			options.HTTPClient = s3TestClient(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Scheme != "https" || r.URL.Host != cosTestBucket+".cos."+cosTestRegion+".myqcloud.com" ||
+					r.URL.Path != "/"+key {
+					t.Errorf("request URL = %s", r.URL)
+				}
+				auth := r.Header.Get("Authorization")
+				if !strings.Contains(auth, "Credential="+accessKey+"/") || !strings.Contains(auth, "/"+cosTestRegion+"/s3/") ||
+					r.Header.Get("X-Amz-Security-Token") != token {
+					t.Error("request used incorrect signing credentials")
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+			})
+		}
+	}
+	const sourceKey = "source/asset/input"
+	source, err := lease.source.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: aws.String(lease.sourceBucket), Key: aws.String(sourceKey),
+	}, probe(sourceKey, "read-key", "read-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = source.Body.Close()
+	const outputKey = "dash/asset/output.mp4"
+	if _, err := lease.playback.PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket: aws.String(lease.dashBucket), Key: aws.String(outputKey), Body: strings.NewReader("video"),
+	}, probe(outputKey, "write-key", "write-token")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCOSCredentialRefreshRejectsStorageDrift(t *testing.T) {
+	for _, c := range []struct{ name, bucket, region string }{
+		{"same target", cosTestBucket, cosTestRegion},
+		{"bucket change", "other-bucket-1234567890", cosTestRegion},
+		{"region change", cosTestBucket, "ap-hongkong"},
+		{"provider change", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			storage, err := NewStorage(config.Settings{RosalesCredentials: true}).forLease(&api.LeaseCredentials{
+				COSBucket: cosTestBucket, COSRegion: cosTestRegion,
+				Output: api.TemporaryCredentials{Expires: time.Now().Add(time.Minute)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			initial := storage.playback
+			expires := time.Now().Add(time.Hour)
+			err = storage.refreshPlaybackCredentials(func() (*api.LeaseCredentials, error) {
+				return &api.LeaseCredentials{
+					COSBucket: c.bucket, COSRegion: c.region, Output: api.TemporaryCredentials{Expires: expires},
+				}, nil
+			}, uploadCredentialRefreshWindow)
+			if c.name == "same target" {
+				if err != nil || storage.playback == initial || !storage.playbackExpiry.Equal(expires) {
+					t.Fatalf("refresh did not replace the credentials: %v", err)
+				}
+				return
+			}
+			var jobErr *JobFailure
+			if !errors.As(err, &jobErr) || jobErr.Code != "storage_access" || jobErr.Retryable || storage.playback != initial {
+				t.Fatalf("drift = %v, want permanent storage_access and existing client", err)
+			}
+		})
+	}
+}
 
 const testUploadName = "video.mp4"
 

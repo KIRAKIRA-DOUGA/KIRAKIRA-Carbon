@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -105,6 +106,30 @@ func TestClaimValidatesReturnedTier(t *testing.T) {
 	}
 }
 
+func TestClaimAdvertisesCOS(t *testing.T) {
+	for _, supportsCOS := range []bool{false, true} {
+		t.Run(fmt.Sprint(supportsCOS), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				want := map[string]any{"sourceKey": "source/example"}
+				if supportsCOS {
+					want["cos"] = true
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !maps.Equal(body, want) {
+					t.Errorf("claim body = %v, %v, want %v", body, err, want)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "token", time.Second, nil)
+			client.SupportsCOS = supportsCOS
+			if job, err := client.Claim("source/example"); err != nil || job != nil {
+				t.Fatalf("claim = %v, %v, want no job", job, err)
+			}
+		})
+	}
+}
+
 func TestPostStatusMapping(t *testing.T) {
 	cases := []struct {
 		status    int
@@ -196,5 +221,54 @@ func TestTemporaryCredentialsAreRedacted(t *testing.T) {
 		if _, err := parseTemporaryCredentials([]byte(bad)); err == nil {
 			t.Errorf("accepted %s", bad)
 		}
+	}
+}
+
+func TestLeaseCredentialProviders(t *testing.T) {
+	const keys = `{"accessKeyId":"AK","secretAccessKey":"SK","sessionToken":"token","expiresAt":1775000000000}`
+	const bucket = "carbon-cos-test-1234567890"
+	const region = "ap-singapore"
+	cases := []struct {
+		name, provider, bucket, region string
+		ok                             bool
+	}{
+		{name: "legacy R2", ok: true},
+		{name: "explicit R2", provider: "r2", ok: true},
+		{name: "COS", provider: "cos", bucket: bucket, region: region, ok: true},
+		{name: "missing COS bucket", provider: "cos", region: region},
+		{name: "invalid COS bucket", provider: "cos", bucket: "no-app-id", region: region},
+		{name: "invalid COS region", provider: "cos", bucket: bucket, region: "ap-singapore.com"},
+		{name: "unknown provider", provider: "other"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fields := map[string]any{"source": json.RawMessage(keys), "output": json.RawMessage(keys)}
+			if c.provider != "" {
+				fields["storageProvider"] = c.provider
+			}
+			if c.bucket != "" {
+				fields["bucket"] = c.bucket
+			}
+			if c.region != "" {
+				fields["region"] = c.region
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(fields)
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "token", time.Second, nil)
+			got, err := client.Credentials(Job{JobID: "job", LeaseID: "lease"})
+			if !c.ok {
+				var apiErr *Error
+				if got != nil || !errors.As(err, &apiErr) || apiErr.Code != "invalid_credentials" {
+					t.Fatalf("invalid credentials = %v, %v", got, err)
+				}
+				return
+			}
+			if err != nil || got == nil || got.COSBucket != c.bucket || got.COSRegion != c.region ||
+				got.Source.AccessKeyID != "AK" || got.Output.AccessKeyID != "AK" {
+				t.Fatalf("credentials = %+v, %v", got, err)
+			}
+		})
 	}
 }

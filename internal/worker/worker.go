@@ -271,10 +271,12 @@ func (w *Worker) rejectNode(reason string) {
 
 // New creates a worker that stops when stop is closed.
 func New(settings config.Settings, stop <-chan struct{}) *Worker {
+	client := api.NewClient(settings.RosalesURL, settings.Token, settings.HTTPTimeout, settings.Tiers)
+	client.SupportsCOS = settings.RosalesCredentials
 	return &Worker{
 		settings: settings,
 		stop:     stop,
-		client:   api.NewClient(settings.RosalesURL, settings.Token, settings.HTTPTimeout, settings.Tiers),
+		client:   client,
 		storage:  NewStorage(settings),
 	}
 }
@@ -316,7 +318,7 @@ func mapEncodeError(err error, disk *DiskBudget) error {
 	return err
 }
 
-// leaseCredentials asks Rosales for short-lived R2 credentials of the current lease.
+// leaseCredentials asks Rosales for short-lived storage credentials of the current lease.
 // Temporary API failures are retried briefly and then reported as a retryable storage failure.
 func (w *Worker) leaseCredentials(job api.Job, check func() error) (*api.LeaseCredentials, error) {
 	if !w.settings.RosalesCredentials {
@@ -381,6 +383,7 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 	if err := check(); err != nil {
 		return nil, err
 	}
+	var leaseStorage *Storage
 	if w.cachedJob != nil && sameSource(job, *w.cachedJob) {
 		if err := disk.preflight(0); err != nil {
 			return nil, err
@@ -401,7 +404,11 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 			}
 			partial := source + ".part"
 			defer os.Remove(partial)
-			if err := w.storage.forLease(credentials).Download(job, partial, check); err != nil {
+			leaseStorage, err = w.storage.forLease(credentials)
+			if err != nil {
+				return err
+			}
+			if err := leaseStorage.Download(job, partial, check); err != nil {
 				return err
 			}
 			if err := os.Rename(partial, source); err != nil {
@@ -453,8 +460,16 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 		if err != nil {
 			return err
 		}
+		if leaseStorage == nil {
+			leaseStorage, err = w.storage.forLease(credentials)
+		} else if credentials != nil {
+			err = leaseStorage.updatePlaybackCredentials(credentials)
+		}
+		if err != nil {
+			return err
+		}
 		var uploadErr error
-		keys, uploadErr = w.storage.forLease(credentials).Upload(job, output, names, check, refreshCredentials)
+		keys, uploadErr = leaseStorage.Upload(job, output, names, check, refreshCredentials)
 		return uploadErr
 	})
 	if err != nil {

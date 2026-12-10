@@ -31,11 +31,23 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Vet and unit tests
-        # Acceptance tests need FFmpeg with libsvtav1; the image builds run the encoder smoke test instead.
+      - name: Extract the production FFmpeg binaries for acceptance tests
+        run: |
+          container="$(docker create mwader/static-ffmpeg:8.1.2 /ffmpeg)"
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/carbon-ffmpeg"
+          docker cp "$container:/ffmpeg" "$RUNNER_TEMP/carbon-ffmpeg/ffmpeg"
+          docker cp "$container:/ffprobe" "$RUNNER_TEMP/carbon-ffmpeg/ffprobe"
+          echo "$RUNNER_TEMP/carbon-ffmpeg" >> "$GITHUB_PATH"
+      - name: Vet, formatting, and tests
         run: |
           go vet ./...
-          go test ./internal/api ./internal/config
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+          go test ./internal/...
 
   image:
     needs: test
