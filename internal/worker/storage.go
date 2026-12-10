@@ -41,7 +41,6 @@ type Storage struct {
 	settings     config.Settings
 	sourceBucket string
 	dashBucket   string
-	cosRegion    string
 	// source and playback are nil when Rosales issues per-lease credentials.
 	source         *s3.Client
 	playback       *s3.Client
@@ -53,34 +52,20 @@ type Storage struct {
 
 // forLease returns a copy that authenticates with the lease's temporary credentials.
 // With static credentials (credentials nil) it returns s unchanged.
-func (s *Storage) forLease(credentials *api.LeaseCredentials) (*Storage, error) {
+func (s *Storage) forLease(credentials *api.LeaseCredentials) *Storage {
 	if credentials == nil {
-		return s, nil
+		return s
 	}
 	lease := *s
-	if credentials.COSRegion != "" {
-		lease.cosRegion = credentials.COSRegion
-		lease.sourceBucket = credentials.COSBucket
-		lease.dashBucket = credentials.COSBucket
-	} else if s.settings.R2Endpoint == "" || s.sourceBucket == "" || s.dashBucket == "" {
-		return nil, &api.Error{Code: "missing_r2_configuration"}
-	}
-	lease.source = lease.newLeaseClient(credentials.Source)
+	source := credentials.Source
+	lease.source = newS3ClientWithToken(s.settings, source.AccessKeyID, source.SecretAccessKey, source.SessionToken)
 	lease.setPlaybackCredentials(credentials.Output)
-	return &lease, nil
+	return &lease
 }
 
 func (s *Storage) setPlaybackCredentials(credentials api.TemporaryCredentials) {
-	s.playback = s.newLeaseClient(credentials)
+	s.playback = newS3ClientWithToken(s.settings, credentials.AccessKeyID, credentials.SecretAccessKey, credentials.SessionToken)
 	s.playbackExpiry = credentials.Expires
-}
-
-func (s *Storage) newLeaseClient(keys api.TemporaryCredentials) *s3.Client {
-	if s.cosRegion != "" {
-		endpoint := s.settings.COSEndpoint(s.cosRegion)
-		return newS3ClientAt(s.settings, endpoint, s.cosRegion, false, keys.AccessKeyID, keys.SecretAccessKey, keys.SessionToken)
-	}
-	return newS3ClientWithToken(s.settings, keys.AccessKeyID, keys.SecretAccessKey, keys.SessionToken)
 }
 
 func (s *Storage) refreshPlaybackCredentials(refresh func() (*api.LeaseCredentials, error), minimumTTL time.Duration) error {
@@ -97,13 +82,6 @@ func (s *Storage) refreshPlaybackCredentials(refresh func() (*api.LeaseCredentia
 	if credentials == nil {
 		return LeaseLost{}
 	}
-	return s.updatePlaybackCredentials(credentials)
-}
-
-func (s *Storage) updatePlaybackCredentials(credentials *api.LeaseCredentials) error {
-	if credentials.COSRegion != s.cosRegion || (s.cosRegion != "" && credentials.COSBucket != s.dashBucket) {
-		return failure("storage_access", false)
-	}
 	s.setPlaybackCredentials(credentials.Output)
 	return nil
 }
@@ -113,10 +91,6 @@ func newS3Client(settings config.Settings, keys config.R2Credentials) *s3.Client
 }
 
 func newS3ClientWithToken(settings config.Settings, accessKey, secretKey, sessionToken string) *s3.Client {
-	return newS3ClientAt(settings, settings.R2Endpoint, "auto", true, accessKey, secretKey, sessionToken)
-}
-
-func newS3ClientAt(settings config.Settings, endpoint, region string, pathStyle bool, accessKey, secretKey, sessionToken string) *s3.Client {
 	dialer := &net.Dialer{Timeout: settings.HTTPTimeout}
 	transport := &http.Transport{
 		Proxy:                 nil,
@@ -129,10 +103,10 @@ func newS3ClientAt(settings config.Settings, endpoint, region string, pathStyle 
 		ForceAttemptHTTP2:     true,
 	}
 	return s3.New(s3.Options{
-		Region:                     region,
-		BaseEndpoint:               aws.String(endpoint),
+		Region:                     "auto",
+		BaseEndpoint:               aws.String(settings.R2Endpoint),
 		Credentials:                credentials.NewStaticCredentialsProvider(accessKey, secretKey, sessionToken),
-		UsePathStyle:               pathStyle,
+		UsePathStyle:               true,
 		HTTPClient:                 &http.Client{Transport: transport},
 		RetryMaxAttempts:           1,
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,

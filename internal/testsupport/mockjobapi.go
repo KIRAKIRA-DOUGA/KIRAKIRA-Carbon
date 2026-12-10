@@ -68,9 +68,6 @@ type QueueOptions struct {
 	FailResultsAfterCommit  int
 	// Issuer, when set, serves the credentials action for a live lease.
 	Issuer CredentialIssuer
-	// COSBucket and COSRegion make the queue's fixtures COS jobs.
-	COSBucket string
-	COSRegion string
 }
 
 // CredentialIssuer returns the credentials response body for a live lease.
@@ -96,8 +93,6 @@ type JobQueue struct {
 	failBefore int
 	failAfter  int
 	issuer     CredentialIssuer
-	cosBucket  string
-	cosRegion  string
 
 	dispatchMu sync.Mutex
 	override   DispatchFunc
@@ -123,14 +118,9 @@ func NewJobQueue(jobs []map[string]any, token string, opts QueueOptions) (*JobQu
 		failBefore:  opts.FailResultsBeforeCommit,
 		failAfter:   opts.FailResultsAfterCommit,
 		issuer:      opts.Issuer,
-		cosBucket:   opts.COSBucket,
-		cosRegion:   opts.COSRegion,
 	}
 	if q.leaseMs < 1 {
 		return nil, errors.New("lease duration must be positive")
-	}
-	if (opts.COSBucket == "") != (opts.COSRegion == "") {
-		return nil, errors.New("COS requires a bucket and region")
 	}
 	for _, job := range jobs {
 		if err := q.Enqueue(job); err != nil {
@@ -384,18 +374,7 @@ func (q *JobQueue) Dispatch(action string, rawBody any, tier *string) (int, any)
 			return 400, errorBody("invalid_request")
 		}
 		q.recordLocked(Event{Kind: "credentials_issued", JobID: jobID, LeaseID: leaseID})
-		credentials := q.issuer(maps.Clone(lease))
-		if q.cosBucket == "" {
-			return 200, credentials
-		}
-		if credentials == nil {
-			return 500, errorBody("credentials_unavailable")
-		}
-		credentials = maps.Clone(credentials)
-		credentials["storageProvider"] = "cos"
-		credentials["bucket"] = q.cosBucket
-		credentials["region"] = q.cosRegion
-		return 200, credentials
+		return 200, q.issuer(maps.Clone(lease))
 	}
 	if action == "renew" {
 		if !hasExactKeys(body, "jobId", "leaseId") {
@@ -419,21 +398,12 @@ func (q *JobQueue) Dispatch(action string, rawBody any, tier *string) (int, any)
 
 func (q *JobQueue) claimLocked(body map[string]any, now int64, tier *string) (int, any) {
 	var preferred string
-	var supportsCOS bool
 	for key, value := range body {
-		var ok bool
-		switch key {
-		case "sourceKey":
-			preferred, ok = value.(string)
-		case "cos":
-			supportsCOS, ok = value.(bool)
-		}
-		if !ok {
+		sourceKey, ok := value.(string)
+		if key != "sourceKey" || !ok {
 			return 400, errorBody("invalid_request")
 		}
-	}
-	if q.cosBucket != "" && !supportsCOS {
-		return 204, nil
+		preferred = sourceKey
 	}
 	tiers := []string{media.BaseTier, "720p", "1080p"}
 	if tier != nil {

@@ -26,7 +26,6 @@ func randomSecret(prefix string) string {
 // write grant for the output prefix. sourceTTL < 0 issues an already expired source credential.
 type issuer struct {
 	storage   *testsupport.S3Fixture
-	cosBucket string
 	sourceTTL time.Duration
 	secrets   []string
 }
@@ -46,13 +45,9 @@ func (i *issuer) issue(lease map[string]any) map[string]any {
 	if sourceTTL == 0 {
 		sourceTTL = time.Minute
 	}
-	sourceBucket, dashBucket := testsupport.SourceBucket, testsupport.DashBucket
-	if i.cosBucket != "" {
-		sourceBucket, dashBucket = i.cosBucket, i.cosBucket
-	}
 	return map[string]any{
-		"source": grant(testsupport.Grant{Bucket: sourceBucket, Object: str(lease["sourceKey"])}, sourceTTL),
-		"output": grant(testsupport.Grant{Bucket: dashBucket, Prefix: str(lease["outputPrefix"])}, time.Minute),
+		"source": grant(testsupport.Grant{Bucket: testsupport.SourceBucket, Object: str(lease["sourceKey"])}, sourceTTL),
+		"output": grant(testsupport.Grant{Bucket: testsupport.DashBucket, Prefix: str(lease["outputPrefix"])}, time.Minute),
 	}
 }
 
@@ -114,41 +109,6 @@ func TestTemporaryCredentialsProduceReadyWithoutStaticKeys(t *testing.T) {
 	if count(events, "result_replayed") != 1 {
 		t.Errorf("result was not replayed idempotently: %v", events)
 	}
-	assertNoSecrets(t, w, grants.secrets)
-}
-
-func TestCOSTemporaryCredentialsProduceReadyWithoutR2Configuration(t *testing.T) {
-	const bucket = "carbon-cos-test-1234567890"
-	const region = "ap-singapore"
-	const sourceKey = "source/cos-upload"
-	s := newSuite(t)
-	data := s.makeSample("silent.mp4", sampleOptions{size: "320x180", rate: 12, seconds: 1})
-	storage := testsupport.NewCOSFixture(bucket)
-	storage.SetSource(sourceKey, data)
-	grants := &issuer{storage: storage, cosBucket: bucket}
-	queue := newQueue(t, []map[string]any{makeJob("cos", baseTier, sourceKey, data, nil)},
-		testsupport.QueueOptions{Issuer: grants.issue, COSBucket: bucket, COSRegion: region})
-	jobsURL, _ := serve(t, queue.Handler())
-	s3URL, _ := serve(t, storage.Handler())
-	if status := post(t, jobsURL, "claim", map[string]any{}, token); status != http.StatusNoContent {
-		t.Fatalf("claim without COS support = %d, want 204", status)
-	}
-
-	w := s.worker(jobsURL, "", "", withOverrides(rosalesCredentials, map[string]string{
-		"CARBON_MAX_JOBS": "1", "R2_SOURCE_BUCKET": "", "R2_DASH_BUCKET": "",
-		"CARBON_COS_ENDPOINT_TEMPLATE": s3URL, "VIDEO_UPLOAD_STORAGE_PROVIDER": "cos",
-	}))
-	w.expectExit(0, 60*time.Second)
-	s.waitForCleanup(w)
-	events := queue.Events()
-	if count(events, "credentials_issued") != 2 || len(storage.Downloads()) != 1 {
-		t.Errorf("expected separate credentials for one download and one upload, events = %v", events)
-	}
-	commits := ofKind(events, "result_committed")
-	if len(commits) != 1 {
-		t.Fatalf("got %d commits, want 1\n%s", len(commits), w.Log())
-	}
-	assertReady(t, commits[0].Job, commits[0].Result, storage, readyOptions{})
 	assertNoSecrets(t, w, grants.secrets)
 }
 

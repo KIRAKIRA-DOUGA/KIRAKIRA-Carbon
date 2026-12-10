@@ -176,45 +176,23 @@ func TestEncoderAndCredentialSettings(t *testing.T) {
 	})
 }
 
-func TestCOSCredentialSettings(t *testing.T) {
+func TestRosalesCredentialsRequireR2Settings(t *testing.T) {
 	for key, value := range map[string]string{
 		"ROSALES_BASE_URL": "https://rosales.example", "ROSALES_WORKER_TOKEN": "token",
-		"CARBON_R2_CREDENTIALS": "rosales", "CARBON_COS_ENDPOINT_TEMPLATE": "",
-		"CARBON_ALLOW_LOCAL_HTTP": "", "VIDEO_UPLOAD_STORAGE_PROVIDER": "cos",
-		"R2_ENDPOINT_URL": "", "R2_SOURCE_BUCKET": "", "R2_DASH_BUCKET": "",
+		"CARBON_R2_CREDENTIALS": "rosales", "CARBON_ALLOW_LOCAL_HTTP": "",
+		"R2_ENDPOINT_URL": "https://r2.example", "R2_SOURCE_BUCKET": "source", "R2_DASH_BUCKET": "dash",
 		"R2_SOURCE_ACCESS_KEY_ID": "", "R2_SOURCE_SECRET_ACCESS_KEY": "",
 		"R2_PLAYBACK_ACCESS_KEY_ID": "", "R2_PLAYBACK_SECRET_ACCESS_KEY": "",
 	} {
 		t.Setenv(key, value)
 	}
-	settings, err := FromEnv()
-	if err != nil || !settings.RosalesCredentials || settings.R2Endpoint != "" ||
-		settings.COSEndpoint("ap-singapore") != "https://cos.ap-singapore.myqcloud.com" {
-		t.Fatalf("pure COS settings = %+v, %v", settings, err)
+	for _, field := range []string{"R2_ENDPOINT_URL", "R2_SOURCE_BUCKET", "R2_DASH_BUCKET"} {
+		t.Run(field, func(t *testing.T) {
+			t.Setenv(field, "")
+			var configErr *Error
+			if _, err := FromEnv(); !errors.As(err, &configErr) || configErr.Name != field {
+				t.Fatalf("missing %s returned %v", field, err)
+			}
+		})
 	}
-	t.Run("static and COS", func(t *testing.T) {
-		t.Setenv("CARBON_R2_CREDENTIALS", "static")
-		if _, err := FromEnv(); err == nil || err.Error() != "COS requires CARBON_R2_CREDENTIALS=rosales" {
-			t.Fatalf("static and COS = %v", err)
-		}
-	})
-	t.Run("template expansion", func(t *testing.T) {
-		t.Setenv("CARBON_COS_ENDPOINT_TEMPLATE", "https://cos.{region}.example/")
-		settings, err := FromEnv()
-		if err != nil || settings.COSEndpoint("ap-singapore") != "https://cos.ap-singapore.example" {
-			t.Fatalf("template = %q, %v", settings.COSEndpoint("ap-singapore"), err)
-		}
-	})
-	t.Run("loopback fixture", func(t *testing.T) {
-		const endpoint = "http://127.0.0.1:8081"
-		t.Setenv("CARBON_COS_ENDPOINT_TEMPLATE", endpoint)
-		if _, err := FromEnv(); err == nil {
-			t.Fatal("loopback HTTP enabled by default")
-		}
-		t.Setenv("CARBON_ALLOW_LOCAL_HTTP", "true")
-		settings, err := FromEnv()
-		if err != nil || settings.COSEndpoint("ap-singapore") != endpoint {
-			t.Fatalf("fixture endpoint = %q, %v", settings.COSEndpoint("ap-singapore"), err)
-		}
-	})
 }

@@ -61,9 +61,7 @@ type multipartUpload struct {
 type S3Fixture struct {
 	// AllowGet gates successful GET responses: while cleared, a GET blocks
 	// for up to 15 s and then fails with 503 SlowDown.
-	AllowGet     *Gate
-	sourceBucket string
-	dashBucket   string
+	AllowGet *Gate
 
 	mu                  sync.Mutex
 	changed             chan struct{}
@@ -161,23 +159,13 @@ func (s *S3Fixture) allowed(r *http.Request, bucket, key, staticKey string, writ
 // NewS3Fixture returns an empty fixture with AllowGet set.
 func NewS3Fixture() *S3Fixture {
 	return &S3Fixture{
-		AllowGet:     NewGate(true),
-		sourceBucket: SourceBucket,
-		dashBucket:   DashBucket,
-		changed:      make(chan struct{}),
-		sources:      map[string][]byte{},
-		outputs:      map[string]Output{},
-		multipart:    map[string]*multipartUpload{},
-		failParts:    map[int]int{},
+		AllowGet:  NewGate(true),
+		changed:   make(chan struct{}),
+		sources:   map[string][]byte{},
+		outputs:   map[string]Output{},
+		multipart: map[string]*multipartUpload{},
+		failParts: map[int]int{},
 	}
-}
-
-// NewCOSFixture uses a single S3-compatible bucket for both source and DASH objects.
-func NewCOSFixture(bucket string) *S3Fixture {
-	fixture := NewS3Fixture()
-	fixture.sourceBucket = bucket
-	fixture.dashBucket = bucket
-	return fixture
 }
 
 // SetSource stores a source object.
@@ -292,7 +280,7 @@ func s3Error(w http.ResponseWriter, r *http.Request, status int, code string) {
 
 func (s *S3Fixture) readSource(w http.ResponseWriter, r *http.Request) {
 	bucket, key := coordinates(r)
-	if bucket != s.sourceBucket || !strings.HasPrefix(key, "source/") || !s.allowed(r, bucket, key, SourceID, false) {
+	if bucket != SourceBucket || !strings.HasPrefix(key, "source/") || !s.allowed(r, bucket, key, SourceID, false) {
 		s3Error(w, r, 403, "AccessDenied")
 		return
 	}
@@ -362,7 +350,7 @@ func (s *S3Fixture) writeOutput(w http.ResponseWriter, r *http.Request) {
 		s3Error(w, r, 400, "IncompleteBody")
 		return
 	}
-	if bucket != s.dashBucket || !strings.HasPrefix(key, "dash/") || !s.allowed(r, bucket, key, PlaybackID, true) {
+	if bucket != DashBucket || !strings.HasPrefix(key, "dash/") || !s.allowed(r, bucket, key, PlaybackID, true) {
 		s3Error(w, r, 403, "AccessDenied")
 		return
 	}
@@ -389,7 +377,7 @@ func (s *S3Fixture) writeOutput(w http.ResponseWriter, r *http.Request) {
 
 func (s *S3Fixture) writeMultipart(w http.ResponseWriter, r *http.Request) {
 	bucket, key := coordinates(r)
-	if bucket != s.dashBucket || !strings.HasPrefix(key, "dash/") || !s.allowed(r, bucket, key, PlaybackID, true) {
+	if bucket != DashBucket || !strings.HasPrefix(key, "dash/") || !s.allowed(r, bucket, key, PlaybackID, true) {
 		s3Error(w, r, 403, "AccessDenied")
 		return
 	}

@@ -271,12 +271,10 @@ func (w *Worker) rejectNode(reason string) {
 
 // New creates a worker that stops when stop is closed.
 func New(settings config.Settings, stop <-chan struct{}) *Worker {
-	client := api.NewClient(settings.RosalesURL, settings.Token, settings.HTTPTimeout, settings.Tiers)
-	client.SupportsCOS = settings.RosalesCredentials
 	return &Worker{
 		settings: settings,
 		stop:     stop,
-		client:   client,
+		client:   api.NewClient(settings.RosalesURL, settings.Token, settings.HTTPTimeout, settings.Tiers),
 		storage:  NewStorage(settings),
 	}
 }
@@ -404,10 +402,7 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 			}
 			partial := source + ".part"
 			defer os.Remove(partial)
-			leaseStorage, err = w.storage.forLease(credentials)
-			if err != nil {
-				return err
-			}
+			leaseStorage = w.storage.forLease(credentials)
 			if err := leaseStorage.Download(job, partial, check); err != nil {
 				return err
 			}
@@ -461,12 +456,9 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 			return err
 		}
 		if leaseStorage == nil {
-			leaseStorage, err = w.storage.forLease(credentials)
+			leaseStorage = w.storage.forLease(credentials)
 		} else if credentials != nil {
-			err = leaseStorage.updatePlaybackCredentials(credentials)
-		}
-		if err != nil {
-			return err
+			leaseStorage.setPlaybackCredentials(credentials.Output)
 		}
 		var uploadErr error
 		keys, uploadErr = leaseStorage.Upload(job, output, names, check, refreshCredentials)

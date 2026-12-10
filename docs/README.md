@@ -51,13 +51,12 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 | --- | --- | --- |
 | `ROSALES_BASE_URL` | 必填 | Rosales 任务接口根地址 |
 | `ROSALES_WORKER_TOKEN` | 必填 | 服务间 Bearer 鉴权密钥 |
-| `R2_ENDPOINT_URL` | 处理 R2 任务时必填 | R2 API 端点 |
-| `R2_SOURCE_BUCKET` | 处理 R2 任务时必填 | 私有原片桶名称（不可与 DASH 桶相同） |
-| `R2_DASH_BUCKET` | 处理 R2 任务时必填 | DASH 产物桶名称 |
-| `CARBON_R2_CREDENTIALS` | `static` | `static` 使用下方长期 R2 密钥；`rosales` 每个租约向 Rosales 申请 R2 或 COS 短期凭证，此时下方四个长期密钥必须留空 |
+| `R2_ENDPOINT_URL` | 必填 | R2 API 端点 |
+| `R2_SOURCE_BUCKET` | 必填 | 私有原片桶名称（不可与 DASH 桶相同） |
+| `R2_DASH_BUCKET` | 必填 | DASH 产物桶名称 |
+| `CARBON_R2_CREDENTIALS` | `static` | `static` 使用下方长期 R2 密钥；`rosales` 每个租约向 Rosales 申请 R2 短期凭证，此时下方四个长期密钥必须留空 |
 | `R2_SOURCE_ACCESS_KEY_ID` / `R2_SOURCE_SECRET_ACCESS_KEY` | `static` 必填 | 原片桶只读凭证 |
 | `R2_PLAYBACK_ACCESS_KEY_ID` / `R2_PLAYBACK_SECRET_ACCESS_KEY` | `static` 必填 | DASH 桶写入凭证 |
-| `CARBON_COS_ENDPOINT_TEMPLATE` | `https://cos.{region}.myqcloud.com` | COS 区域端点，`{region}` 来自租约凭证。本地测试可用 `CARBON_ALLOW_LOCAL_HTTP=true` 配合回环 HTTP 地址 |
 | `CARBON_VIDEO_ENCODER` | `libsvtav1` | 视频编码器：`libsvtav1`（CPU）或 `av1_nvenc`（NVIDIA RTX 40 / 50 系硬件 AV1） |
 | `CARBON_NVENC_PROFILE` | `balanced` | `av1_nvenc` 参数档：`fast` / `balanced` / `quality` |
 | `CARBON_REQUIRE_NVENC` | `false` | `true` 时只允许 `av1_nvenc`，启动后实测 2 秒硬件编码，失败以退出码 `3` 退出，不回退 CPU |
@@ -158,7 +157,7 @@ go run ./cmd/carbon
 
 ### 1. `POST /video/asset/carbon/jobs/claim`
 
-请求体默认是 `{}`。本地有缓存原片时加上 `"sourceKey": "source/..."`。凭证模式为 `rosales` 时加上 `"cos": true`，允许 Rosales 分配 COS 任务。若配置了 `CARBON_TIER`，会附加请求头 `X-Carbon-Tier`。
+请求体默认是 `{}`。本地有缓存原片时加上 `"sourceKey": "source/..."`。若配置了 `CARBON_TIER`，会附加请求头 `X-Carbon-Tier`。
 
 * **`204`**：无可用任务。`CARBON_IDLE_POLL_SECONDS` 为 `0` 时正常退出，否则等待相应秒数后再领取。
 * **`200`**：返回任务与租约信息：
@@ -242,7 +241,7 @@ go run ./cmd/carbon
 请求体为 `{ "jobId": "job-01", "leaseId": "lease-01" }`，在下载原片前与上传产物前各请求一次。
 
 * **`200`**：返回两组作用域受限的短期凭证（有效期 1 小时）。`source` 仅允许读取当前 `sourceKey`，`output` 仅允许写入当前 `outputPrefix`。每组含 `accessKeyId`、`secretAccessKey`、`sessionToken`、`expiresAt`（Unix 毫秒）。
-* R2 响应可省略 `storageProvider`，也可返回 `"storageProvider": "r2"`。COS 响应返回 `"storageProvider": "cos"`、`bucket`（含 APPID 后缀）和 `region`。同一租约内凭证刷新必须保留存储服务、桶和区域。
+* R2 响应可省略 `storageProvider`，也可返回 `"storageProvider": "r2"`。原片桶、产物桶和端点使用 Carbon 的 R2 配置。
 * **`409`**：租约已失效，中止当前任务。
 * 凭证不会写入日志；过期或越权返回 `403` 时，回报可重试的 `storage_access`。
 
@@ -261,16 +260,12 @@ go run ./cmd/carbon
 
 ## 五、对象存储与 CDN 集成
 
-### 1. R2 双桶与 COS 单桶
+### 1. R2 原片桶与产物桶
 
 | 桶 | 路径前缀 | 访问方式 |
 | --- | --- | --- |
 | 原片桶（私有） | `source/<assetId>/<uploadId>/input` | 关闭公网访问；前端通过预签名分片直传，Carbon 使用只读凭证校验 `If-Match` 下载 |
 | DASH 桶 | `dash/<assetId>/<uploadId>/<tier>/<leaseId>/...` | Carbon 使用写入凭证上传；绑定 HTTPS 自定义域名供 CDN 回源，开启 `Range` 与播放 CORS |
-
-COS 的 `source/` 和 `dash/` 前缀在同一个私有桶中，用两组短期凭证隔离读写权限。Carbon 以虚拟主机地址 `https://<bucket>.cos.<region>.myqcloud.com` 访问该桶。
-
-处理 COS 任务的节点必须使用 `CARBON_R2_CREDENTIALS=rosales`。为 Carbon 设置 `VIDEO_UPLOAD_STORAGE_PROVIDER=cos` 或自定义 `CARBON_COS_ENDPOINT_TEMPLATE` 时，`static` 模式会在启动时退出。只处理 COS 的部署可以省略 R2 端点与桶配置。迁移期间仍需处理 R2 任务的节点应保留全部三项配置，直到待处理的 R2 任务清空。
 
 ### 2. 主 MPD 合并与鉴权
 
