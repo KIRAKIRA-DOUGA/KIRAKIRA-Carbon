@@ -398,7 +398,16 @@ func (q *JobQueue) Dispatch(action string, rawBody any, tier *string) (int, any)
 
 func (q *JobQueue) claimLocked(body map[string]any, now int64, tier *string) (int, any) {
 	var preferred string
+	limit := 1
 	for key, value := range body {
+		if key == "maxTiers" {
+			n, err := strconv.Atoi(fmt.Sprint(value))
+			if err != nil || !isPositiveInteger(value) || n > 3 {
+				return 400, errorBody("invalid_request")
+			}
+			limit = n
+			continue
+		}
 		sourceKey, ok := value.(string)
 		if key != "sourceKey" || !ok {
 			return 400, errorBody("invalid_request")
@@ -427,6 +436,8 @@ func (q *JobQueue) claimLocked(body map[string]any, now int64, tier *string) (in
 		return 2 + slices.Index(tiers, jobTier)
 	}
 	slices.SortStableFunc(candidates, func(a, b string) int { return rank(a) - rank(b) })
+	var group []map[string]any
+	used := map[any]bool{}
 	for _, jobID := range candidates {
 		job := q.jobs[jobID]
 		if !slices.Contains(tiers, job["tier"].(string)) {
@@ -438,6 +449,15 @@ func (q *JobQueue) claimLocked(body map[string]any, now int64, tier *string) (in
 		if lease := q.leases[jobID]; lease != nil && lease["leaseUntil"].(int64) > now {
 			continue
 		}
+		if len(group) > 0 {
+			first := group[0]
+			if job["tier"] == media.BaseTier {
+				break
+			}
+			if used[job["tier"]] || first["assetId"] != job["assetId"] || first["sourceKey"] != job["sourceKey"] || first["sourceEtag"] != job["sourceEtag"] || first["sourceSize"] != job["sourceSize"] {
+				continue
+			}
+		}
 		leaseID := newLeaseID()
 		leased := maps.Clone(job)
 		leased["outputPrefix"] = fmt.Sprint(job["outputPrefix"]) + leaseID + "/"
@@ -446,7 +466,17 @@ func (q *JobQueue) claimLocked(body map[string]any, now int64, tier *string) (in
 		q.leases[jobID] = leased
 		q.attempts[jobID]++
 		q.recordLocked(Event{Kind: "claimed", Job: maps.Clone(leased)})
-		return 200, maps.Clone(leased)
+		group = append(group, maps.Clone(leased))
+		used[job["tier"]] = true
+		if len(group) == limit {
+			break
+		}
+	}
+	if len(group) == 1 {
+		return 200, group[0]
+	}
+	if len(group) > 1 {
+		return 200, map[string]any{"jobs": group}
 	}
 	return 204, nil
 }

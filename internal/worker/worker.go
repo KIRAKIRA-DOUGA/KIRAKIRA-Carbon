@@ -351,29 +351,55 @@ func (w *Worker) leaseCredentials(job api.Job, check func() error) (*api.LeaseCr
 	}
 }
 
-func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot string) (map[string]any, error) {
+// A batch owns one scratch directory until the final independent upload finishes.
+type encodeBatch struct {
+	leases   []*Lease
+	work     string
+	outcomes map[string]media.Outcome
+}
+
+func (batch *encodeBatch) cleanup() {
+	if batch.work != "" {
+		os.RemoveAll(batch.work)
+		batch.work = ""
+	}
+}
+
+func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot string, batch *encodeBatch) (map[string]any, error) {
 	settings := w.settings
 	if job.SourceSize > settings.MaxSourceBytes {
 		return nil, failure("source_too_large", false)
+	}
+	checkLease := func() error {
+		if err := lease.Check(); err != nil {
+			return err
+		}
+		if time.Since(start) >= settings.MaxJobDuration {
+			return failure("job_timeout", false)
+		}
+		return nil
+	}
+	if outcome, ok := batch.outcomes[job.Tier]; ok {
+		return w.uploadTier(job, filepath.Join(batch.work, "dash"), outcome, checkLease)
 	}
 	work, err := makeScratch(settings.WorkDir, "job-")
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(work)
+	defer func() {
+		if batch.work != work {
+			os.RemoveAll(work)
+		}
+	}()
 	source := filepath.Join(cacheRoot, "source")
 	output := filepath.Join(work, "dash")
 	if err := os.Mkdir(output, 0o700); err != nil {
 		return nil, err
 	}
 	disk := newDiskBudget(output, settings.MaxOutputBytes, settings.MinFreeBytes)
-
 	check := func() error {
-		if err := lease.Check(); err != nil {
+		if err := checkLease(); err != nil {
 			return err
-		}
-		if time.Since(start) >= settings.MaxJobDuration {
-			return failure("job_timeout", false)
 		}
 		return disk.check(false)
 	}
@@ -381,7 +407,6 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 	if err := check(); err != nil {
 		return nil, err
 	}
-	var leaseStorage *Storage
 	if w.cachedJob != nil && sameSource(job, *w.cachedJob) {
 		if err := disk.preflight(0); err != nil {
 			return nil, err
@@ -402,7 +427,7 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 			}
 			partial := source + ".part"
 			defer os.Remove(partial)
-			leaseStorage = w.storage.forLease(credentials)
+			leaseStorage := w.storage.forLease(credentials)
 			if err := leaseStorage.Download(job, partial, check); err != nil {
 				return err
 			}
@@ -418,12 +443,34 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 		}
 	}
 
-	var outcome media.Outcome
+	tiers := []string{job.Tier}
+	for _, other := range batch.leases {
+		if other != lease && other.Check() == nil {
+			tiers = append(tiers, other.job.Tier)
+		}
+	}
+	// Only the first attempt may fan out. On failure subsequent leases use the source cache.
+	batch.leases = nil
+	var outcomes map[string]media.Outcome
 	err = stage("encode", job, func() error {
+		opts := media.EncodeOptions{Check: check, MaxDurationSeconds: settings.MaxSourceSeconds, Video: settings.Video}
 		var encodeErr error
-		outcome, encodeErr = media.EncodeTier(source, output, job.Tier, media.EncodeOptions{
-			Check: check, MaxDurationSeconds: settings.MaxSourceSeconds, Video: settings.Video,
-		})
+		outcomes, encodeErr = media.EncodeTiers(source, output, tiers, opts)
+		if encodeErr == nil {
+			encodeErr = disk.check(true)
+		}
+		if encodeErr != nil && len(tiers) > 1 && lease.Check() == nil && time.Since(start) < settings.MaxJobDuration {
+			// Batch output may exceed the shared disk cap or the GPU session limit.
+			// Never publish partial files from an interrupted FFmpeg invocation.
+			Log("encode", "single_fallback", &job, nil, Field{"tiers", tiers}, Field{"code", ErrorCode(encodeErr)})
+			if err := os.RemoveAll(output); err != nil {
+				return err
+			}
+			if err := os.Mkdir(output, 0o700); err != nil {
+				return err
+			}
+			outcomes, encodeErr = media.EncodeTiers(source, output, tiers[:1], opts)
+		}
 		if encodeErr != nil {
 			if errors.As(encodeErr, new(*media.EncoderUnavailable)) {
 				w.encoderFailed = true
@@ -438,6 +485,14 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 	if err != nil {
 		return nil, err
 	}
+	if len(outcomes) > 1 {
+		batch.work = work
+		batch.outcomes = outcomes
+	}
+	return w.uploadTier(job, output, outcomes[job.Tier], check)
+}
+
+func (w *Worker) uploadTier(job api.Job, output string, outcome media.Outcome, check func() error) (map[string]any, error) {
 	if outcome.Skipped {
 		return map[string]any{"status": "skipped", "reason": "source_resolution"}, nil
 	}
@@ -448,18 +503,14 @@ func (w *Worker) transcode(job api.Job, lease *Lease, start time.Time, cacheRoot
 	sort.Strings(names)
 	names = append(names, "manifest-"+job.Tier+".mpd")
 	var keys []string
-	err = stage("upload", job, func() error {
+	err := stage("upload", job, func() error {
 		// Fetch fresh credentials after encoding so their TTL only has to cover the upload.
 		refreshCredentials := func() (*api.LeaseCredentials, error) { return w.leaseCredentials(job, check) }
 		credentials, err := refreshCredentials()
 		if err != nil {
 			return err
 		}
-		if leaseStorage == nil {
-			leaseStorage = w.storage.forLease(credentials)
-		} else if credentials != nil {
-			leaseStorage.setPlaybackCredentials(credentials.Output)
-		}
+		leaseStorage := w.storage.forLease(credentials)
 		var uploadErr error
 		keys, uploadErr = leaseStorage.Upload(job, output, names, check, refreshCredentials)
 		return uploadErr
@@ -502,7 +553,32 @@ func (w *Worker) report(job api.Job, result map[string]any, lease *Lease) (bool,
 	panic("unreachable result retry state")
 }
 
-func (w *Worker) handle(job api.Job, started time.Time, cacheRoot string) (err error) {
+func (w *Worker) handle(job api.Job, started time.Time, cacheRoot string) error {
+	return w.handleBatch([]api.Job{job}, started, cacheRoot)
+}
+
+func (w *Worker) handleBatch(jobs []api.Job, started time.Time, cacheRoot string) error {
+	leases := make([]*Lease, len(jobs))
+	for i, job := range jobs {
+		leases[i] = startLease(job, w.client, w.stop, w.settings.RenewInterval)
+	}
+	batch := &encodeBatch{leases: leases}
+	defer batch.cleanup()
+	var firstErr error
+	for i, lease := range leases {
+		if batch.leases != nil {
+			batch.leases = leases[i:]
+		}
+		if err := w.handleLease(lease, started, cacheRoot, batch); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		lease.close()
+	}
+	return firstErr
+}
+
+func (w *Worker) handleLease(lease *Lease, started time.Time, cacheRoot string, batch *encodeBatch) (err error) {
+	job := lease.job
 	outcome := "abandoned"
 	code := ""
 	defer func() {
@@ -512,14 +588,12 @@ func (w *Worker) handle(job api.Job, started time.Time, cacheRoot string) (err e
 		}
 		Log("job", outcome, &job, &started, fields...)
 	}()
-	lease := startLease(job, w.client, w.stop, w.settings.RenewInterval)
-	defer lease.close()
 
 	run := func() error {
 		if err := lease.Check(); err != nil {
 			return err
 		}
-		result, err := w.transcode(job, lease, started, cacheRoot)
+		result, err := w.transcode(job, lease, started, cacheRoot, batch)
 		if err != nil {
 			var jobFailure *JobFailure
 			switch {
@@ -611,11 +685,18 @@ func (w *Worker) Run() error {
 		if w.cachedJob != nil {
 			preferred = w.cachedJob.SourceKey
 		}
-		job, err := w.client.Claim(preferred)
+		limit := 3
+		if w.settings.MaxJobs > 0 {
+			limit = min(limit, w.settings.MaxJobs-handled)
+		}
+		if len(w.settings.Tiers) > 0 {
+			limit = min(limit, len(w.settings.Tiers))
+		}
+		jobs, err := w.client.ClaimBatch(preferred, limit)
 		if err != nil {
 			return err
 		}
-		if job == nil {
+		if len(jobs) == 0 {
 			Log("claim", "empty", nil, &started)
 			if w.settings.IdlePollInterval == 0 {
 				break
@@ -626,9 +707,11 @@ func (w *Worker) Run() error {
 			}
 			continue
 		}
-		handled++
-		Log("claim", "claimed", job, &started)
-		if err := w.handle(*job, time.Now(), cacheRoot); err != nil {
+		handled += len(jobs)
+		for i := range jobs {
+			Log("claim", "claimed", &jobs[i], &started, Field{"batchSize", len(jobs)})
+		}
+		if err := w.handleBatch(jobs, time.Now(), cacheRoot); err != nil {
 			return err
 		}
 		if stopped(w.stop) {

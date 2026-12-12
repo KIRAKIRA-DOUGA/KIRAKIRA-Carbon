@@ -51,10 +51,81 @@ func streamInt(value string) (int, error) {
 
 // EncodeTier encodes source into output as one single-file DASH tier.
 func EncodeTier(source, output, tier string, options EncodeOptions) (Outcome, error) {
+	results, err := EncodeTiers(source, output, []string{tier}, options)
+	return results[tier], err
+}
+
+type tierPlan struct {
+	tier, filter, manifest string
+	args                   []string
+	audio                  bool
+}
+
+func planTier(tier, absoluteOutput string, video Stream, audio *Stream, short int, sourceFPS *big.Rat, options EncodeOptions) (tierPlan, error) {
 	profile, ok := Profile(tier)
 	if !ok {
-		return Outcome{}, fmt.Errorf("unsupported tier")
+		return tierPlan{}, fmt.Errorf("unsupported tier")
 	}
+	outShort, planned, err := PlanOutput(tier, short)
+	if err != nil {
+		return tierPlan{}, err
+	}
+	if !planned {
+		return tierPlan{}, nil
+	}
+
+	fps := sourceFPS
+	if limit := profile.MaxFrameRate(); fps.Cmp(limit) > 0 {
+		fps = limit
+	}
+	maxrate := ScaledMaxrate(profile, outShort, fps)
+	fpsFloat, _ := fps.Float64()
+	displayWidth := "iw*sar"
+	landscape := fmt.Sprintf("gte(%s,ih)", displayWidth)
+	outWidth := fmt.Sprintf("'if(%s,2*round(%d*%s/(2*ih)),%d)'", landscape, outShort, displayWidth, outShort)
+	outHeight := fmt.Sprintf("'if(%s,%d,2*round(%d*ih/(2*%s)))'", landscape, outShort, outShort, displayWidth)
+	scale := `setsar=sar=if(gt(sar\,0)\,sar\,1):max=65535,` +
+		options.Video.scaleFilter(video, outWidth, outHeight) + "," +
+		fmt.Sprintf("setsar=1,fps=%s", ratString(fps))
+	if !options.Video.HardwareDecode(video) {
+		scale += ",format=" + options.Video.pixelFormat()
+	}
+	gop := int(math.RoundToEven(fpsFloat * SegDuration))
+	videoArgs, err := VideoEncoderArgs(options.Video, profile, maxrate, gop)
+	if err != nil {
+		return tierPlan{}, err
+	}
+	args := videoArgs
+	sets := "id=0,streams=v"
+	hasAudio := tier == BaseTier && audio != nil
+	if hasAudio {
+		channels, kbps := SelectAudioEncoding(*audio)
+		args = append(args,
+			"-map", fmt.Sprintf("0:%d", audio.Index),
+			"-c:a", "libopus", "-b:a", fmt.Sprintf("%dk", kbps), "-vbr", "on",
+			"-ac", strconv.Itoa(channels), "-ar", "48000",
+		)
+		sets += " id=1,streams=a"
+	} else {
+		args = append(args, "-an")
+	}
+
+	manifestPath := filepath.Join(absoluteOutput, "manifest-"+tier+".mpd")
+	// One fragmented MP4 per Representation; the MPD addresses segments by byte range.
+	args = append(args,
+		"-f", "dash", "-adaptation_sets", sets, "-seg_duration", SegCutThreshold,
+		"-use_template", "0", "-use_timeline", "0", "-dash_segment_type", "mp4",
+		"-single_file", "1", "-global_sidx", "1",
+		"-single_file_name", "media-"+tier+"-$RepresentationID$.mp4",
+		manifestPath,
+	)
+
+	return tierPlan{tier: tier, filter: scale, manifest: manifestPath, args: args, audio: hasAudio}, nil
+}
+
+// EncodeTiers decodes a source once and writes independent single-file DASH outputs.
+// All branches scale from the original frames, including when their frame rates differ.
+func EncodeTiers(source, output string, tiers []string, options EncodeOptions) (map[string]Outcome, error) {
 	check := options.Check
 	if check == nil {
 		check = NoCheck
@@ -74,132 +145,114 @@ func EncodeTier(source, output, tier string, options EncodeOptions) (Outcome, er
 	}
 
 	if err := checkProcessing(); err != nil {
-		return Outcome{}, err
+		return nil, err
 	}
 	video, audio, duration, err := InspectSource(source, checkProcessing)
 	if err != nil {
-		return Outcome{}, err
+		return nil, err
 	}
 	if options.MaxDurationSeconds > 0 && duration > options.MaxDurationSeconds {
-		return Outcome{}, &VideoDurationLimit{"source exceeds duration limit"}
+		return nil, &VideoDurationLimit{"source exceeds duration limit"}
 	}
 	invalidDimensions := invalidVideo("invalid source dimensions or frame rate")
 	width, errWidth := streamInt(video.Width.String())
 	height, errHeight := streamInt(video.Height.String())
 	sourceFPS, fpsOK := ParseFrameRate(video.AvgFrameRate)
 	if errWidth != nil || errHeight != nil || !fpsOK {
-		return Outcome{}, invalidDimensions
+		return nil, invalidDimensions
 	}
 	short := DisplayShortEdge(width, height, video.SampleAspectRatio)
 	if sourceFPS.Sign() <= 0 || short <= 0 {
-		return Outcome{}, invalidDimensions
-	}
-	outShort, planned, err := PlanOutput(tier, short)
-	if err != nil {
-		return Outcome{}, err
-	}
-	if !planned {
-		return Outcome{Skipped: true}, nil
+		return nil, invalidDimensions
 	}
 
-	fps := sourceFPS
-	if limit := profile.MaxFrameRate(); fps.Cmp(limit) > 0 {
-		fps = limit
-	}
-	maxrate := ScaledMaxrate(profile, outShort, fps)
-	fpsFloat, _ := fps.Float64()
-	displayWidth := "iw*sar"
-	landscape := fmt.Sprintf("gte(%s,ih)", displayWidth)
-	outWidth := fmt.Sprintf("'if(%s,2*round(%d*%s/(2*ih)),%d)'", landscape, outShort, displayWidth, outShort)
-	outHeight := fmt.Sprintf("'if(%s,%d,2*round(%d*ih/(2*%s)))'", landscape, outShort, outShort, displayWidth)
-	scale := `setsar=sar=if(gt(sar\,0)\,sar\,1):max=65535,` +
-		options.Video.scaleFilter(video, outWidth, outHeight) + "," +
-		fmt.Sprintf("setsar=1,fps=%s", ratString(fps))
-	if !options.Video.HardwareDecode(video) {
-		scale += ",format=" + options.Video.pixelFormat()
-	}
 	absoluteSource, err := filepath.Abs(source)
 	if err != nil {
-		return Outcome{}, err
-	}
-	gop := int(math.RoundToEven(fpsFloat * SegDuration))
-	videoArgs, err := VideoEncoderArgs(options.Video, profile, maxrate, gop)
-	if err != nil {
-		return Outcome{}, err
-	}
-	args := append([]string{"ffmpeg", "-nostdin", "-v", "warning"}, Input...)
-	args = append(args, options.Video.inputArgs(video)...)
-	args = append(args,
-		"-i", absoluteSource,
-		"-map", fmt.Sprintf("0:%d", video.Index), "-filter:v:0", scale,
-	)
-	args = append(args, videoArgs...)
-
-	sets := "id=0,streams=v"
-	hasAudio := tier == BaseTier && audio != nil
-	if hasAudio {
-		channels, kbps := SelectAudioEncoding(*audio)
-		args = append(args,
-			"-map", fmt.Sprintf("0:%d", audio.Index),
-			"-c:a", "libopus", "-b:a", fmt.Sprintf("%dk", kbps), "-vbr", "on",
-			"-ac", strconv.Itoa(channels), "-ar", "48000",
-		)
-		sets += " id=1,streams=a"
-	} else {
-		args = append(args, "-an")
-	}
-
-	if err := os.MkdirAll(output, 0o700); err != nil {
-		return Outcome{}, err
+		return nil, err
 	}
 	absoluteOutput, err := filepath.Abs(output)
 	if err != nil {
-		return Outcome{}, err
+		return nil, err
 	}
-	manifestPath := filepath.Join(absoluteOutput, "manifest-"+tier+".mpd")
-	// One fragmented MP4 per Representation; the MPD addresses segments by byte range.
-	args = append(args,
-		"-f", "dash", "-adaptation_sets", sets, "-seg_duration", SegCutThreshold,
-		"-use_template", "0", "-use_timeline", "0", "-dash_segment_type", "mp4",
-		"-single_file", "1", "-global_sidx", "1",
-		"-single_file_name", "media-"+tier+"-$RepresentationID$.mp4",
-		manifestPath,
-	)
-
+	results := make(map[string]Outcome, len(tiers))
+	var plans []tierPlan
+	for _, tier := range tiers {
+		if _, ok := results[tier]; ok {
+			return nil, fmt.Errorf("duplicate tier")
+		}
+		plan, err := planTier(tier, absoluteOutput, video, audio, short, sourceFPS, options)
+		if err != nil {
+			return nil, err
+		}
+		results[tier] = Outcome{Skipped: plan.tier == ""}
+		if plan.tier != "" {
+			plans = append(plans, plan)
+		}
+	}
+	if len(plans) == 0 {
+		return results, nil
+	}
+	if err := os.MkdirAll(output, 0o700); err != nil {
+		return nil, err
+	}
+	args := append([]string{"ffmpeg", "-nostdin", "-v", "warning"}, Input...)
+	args = append(args, options.Video.inputArgs(video)...)
+	args = append(args, "-i", absoluteSource)
+	if len(plans) == 1 {
+		args = append(args, "-map", fmt.Sprintf("0:%d", video.Index), "-filter:v:0", plans[0].filter)
+		args = append(args, plans[0].args...)
+	} else {
+		var graph strings.Builder
+		fmt.Fprintf(&graph, "[0:%d]split=%d", video.Index, len(plans))
+		for i := range plans {
+			fmt.Fprintf(&graph, "[in%d]", i)
+		}
+		for i, plan := range plans {
+			fmt.Fprintf(&graph, ";[in%d]%s[out%d]", i, plan.filter, i)
+		}
+		args = append(args, "-filter_complex", graph.String())
+		for i, plan := range plans {
+			args = append(args, "-map", fmt.Sprintf("[out%d]", i))
+			args = append(args, plan.args...)
+		}
+	}
 	code, _, diagnostics, err := runMedia(args, absoluteOutput, checkProcessing, false)
 	if err != nil {
-		return Outcome{}, err
+		return nil, err
 	}
 	// The wrapper can log an unsupported SVT option and continue encoding.
 	if bytes.Contains(diagnostics, []byte("Error parsing option")) {
-		return Outcome{}, invalidOutput("FFmpeg rejected an encoder option")
+		return nil, invalidOutput("FFmpeg rejected an encoder option")
 	}
 	if code < 0 {
-		return Outcome{}, invalidOutput("FFmpeg terminated unexpectedly")
+		return nil, invalidOutput("FFmpeg terminated unexpectedly")
 	}
 	if code != 0 {
 		// A hardware encoder that fails to open is a node problem, not a bad source.
 		if options.Video.encoder() == EncoderNVENCAV1 && nvencOpenFailure(diagnostics) {
-			return Outcome{}, &EncoderUnavailable{"av1_nvenc failed to initialize"}
+			return nil, &EncoderUnavailable{"av1_nvenc failed to initialize"}
 		}
-		if options.Video.HardwareDecode(video) {
+		if len(tiers) == 1 && options.Video.HardwareDecode(video) {
 			// NVDEC rejects some streams that the software decoder handles (odd profiles, damaged
 			// bitstreams). Retry once with CPU decoding before declaring the source invalid.
 			if err := os.RemoveAll(absoluteOutput); err != nil {
-				return Outcome{}, err
+				return nil, err
 			}
 			retry := options
 			retry.Video.cpuDecode = true
-			return EncodeTier(source, output, tier, retry)
+			return EncodeTiers(source, output, tiers, retry)
 		}
-		return Outcome{}, invalidVideo("FFmpeg failed to encode the source")
+		return nil, invalidVideo("FFmpeg failed to encode the source")
 	}
 
-	files, err := validateOutput(manifestPath, absoluteOutput, tier, hasAudio, checkProcessing)
-	if err != nil {
-		return Outcome{}, err
+	for _, plan := range plans {
+		files, err := validateOutput(plan.manifest, absoluteOutput, plan.tier, plan.audio, checkProcessing)
+		if err != nil {
+			return nil, err
+		}
+		results[plan.tier] = Outcome{Duration: duration, Files: files}
 	}
-	return Outcome{Duration: duration, Files: files}, nil
+	return results, nil
 }
 
 func validateOutput(manifestPath, output, tier string, hasAudio bool, check Check) ([]string, error) {

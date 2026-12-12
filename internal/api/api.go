@@ -284,7 +284,23 @@ func (c *Client) post(ctx context.Context, action string, body map[string]any) (
 
 // Claim leases the next job, preferring sourceKey when it is not empty. It returns nil when the queue is empty.
 func (c *Client) Claim(sourceKey string) (*Job, error) {
+	jobs, err := c.ClaimBatch(sourceKey, 1)
+	if err != nil || len(jobs) == 0 {
+		return nil, err
+	}
+	return &jobs[0], nil
+}
+
+// ClaimBatch accepts a legacy single job or a bounded set of distinct leases for one source.
+func (c *Client) ClaimBatch(sourceKey string, limit int) ([]Job, error) {
+	invalid := &Error{Code: "invalid_claim"}
+	if limit < 1 || limit > 3 {
+		return nil, invalid
+	}
 	body := map[string]any{}
+	if limit > 1 {
+		body["maxTiers"] = limit
+	}
 	if sourceKey != "" {
 		body["sourceKey"] = sourceKey
 	}
@@ -295,12 +311,30 @@ func (c *Client) Claim(sourceKey string) (*Job, error) {
 	if status == 204 {
 		return nil, nil
 	}
-	if status == 200 {
-		if job, err := ParseJob(fields); err == nil && (len(c.Tiers) == 0 || slices.Contains(c.Tiers, job.Tier)) {
-			return &job, nil
+	if status != 200 {
+		return nil, invalid
+	}
+	rows := []map[string]json.RawMessage{fields}
+	if raw, ok := fields["jobs"]; ok {
+		if json.Unmarshal(raw, &rows) != nil || len(rows) < 2 || len(rows) > limit {
+			return nil, invalid
 		}
 	}
-	return nil, &Error{Code: "invalid_claim"}
+	var jobs []Job
+	for _, row := range rows {
+		job, err := ParseJob(row)
+		if err != nil || (len(c.Tiers) > 0 && !slices.Contains(c.Tiers, job.Tier)) {
+			return nil, invalid
+		}
+		for _, prev := range jobs {
+			if job.JobID == prev.JobID || job.LeaseID == prev.LeaseID || job.Tier == prev.Tier ||
+				job.SourceKey != prev.SourceKey || job.AssetID != prev.AssetID || job.SourceETag != prev.SourceETag || job.SourceSize != prev.SourceSize {
+				return nil, invalid
+			}
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
 }
 
 // Renew extends the lease. It returns 0 when the lease is gone.

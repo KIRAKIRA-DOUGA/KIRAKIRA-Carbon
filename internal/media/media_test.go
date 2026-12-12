@@ -288,6 +288,40 @@ func makeSample(t *testing.T, path, size string, rate, seconds int, sar string) 
 	}
 }
 
+func TestSharedDecodeOutputs(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	root := t.TempDir()
+	source := filepath.Join(root, "audio.mp4")
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=4:duration=2", "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "mpeg4", "-c:a", "aac", source).CombinedOutput(); err != nil {
+		t.Fatalf("sample: %v %s", err, out)
+	}
+	tiers := []string{"540p", "720p", "1080p"}
+	for _, group := range [][]string{tiers, tiers[1:]} {
+		output := filepath.Join(root, group[0])
+		results, err := EncodeTiers(source, output, group, EncodeOptions{Timeout: 90 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tier := range group {
+			count := 1
+			if tier == BaseTier {
+				count++
+			}
+			if results[tier].Duration <= 0 || len(results[tier].Files) != count {
+				t.Fatalf("%s: %+v", tier, results)
+			}
+		}
+	}
+	small := filepath.Join(root, "small.mp4")
+	makeSample(t, small, "640x360", 4, 1, "")
+	results, err := EncodeTiers(small, filepath.Join(root, "small"), tiers, EncodeOptions{Timeout: 30 * time.Second})
+	if err != nil || results[BaseTier].Skipped || !results["720p"].Skipped || !results["1080p"].Skipped {
+		t.Fatalf("low resolution: %+v %v", results, err)
+	}
+}
+
 func TestOutputDimensionsFollowDisplayShortEdge(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not available")

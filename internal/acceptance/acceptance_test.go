@@ -767,8 +767,8 @@ func TestEnqueueDuringEmptyReplyRunsOnNextStart(t *testing.T) {
 	first.expectExit(0, 15*time.Second)
 	calls := queue.Calls()
 	if len(calls) != 1 || calls[0].Action != "claim" || calls[0].Tier != nil ||
-		!reflect.DeepEqual(calls[0].Body, map[string]any{}) {
-		t.Fatalf("dispatch calls = %+v, want exactly one claim {}", calls)
+		!reflect.DeepEqual(calls[0].Body, map[string]any{"maxTiers": json.Number("3")}) {
+		t.Fatalf("dispatch calls = %+v, want exactly one adaptive claim", calls)
 	}
 	queue.SetDispatch(nil)
 	if d := storage.Downloads(); len(d) > 0 {
@@ -881,8 +881,8 @@ func TestUnavailableClaimAPIExitsAfterOneRequest(t *testing.T) {
 	w.expectExit(1, 15*time.Second)
 	calls := queue.Calls()
 	if len(calls) != 1 || calls[0].Action != "claim" || calls[0].Tier != nil ||
-		!reflect.DeepEqual(calls[0].Body, map[string]any{}) {
-		t.Fatalf("dispatch calls = %+v, want exactly one claim {}", calls)
+		!reflect.DeepEqual(calls[0].Body, map[string]any{"maxTiers": json.Number("3")}) {
+		t.Fatalf("dispatch calls = %+v, want exactly one adaptive claim", calls)
 	}
 	if d := storage.Downloads(); len(d) > 0 {
 		t.Errorf("unexpected downloads %v", d)

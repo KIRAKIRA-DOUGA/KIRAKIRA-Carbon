@@ -37,6 +37,37 @@ func parse(t *testing.T, fields map[string]any) (Job, error) {
 	return ParseJobJSON(data)
 }
 
+func TestClaimBatch(t *testing.T) {
+	first := claimed(nil)
+	second := claimed(map[string]any{"jobId": "second", "tier": "720p", "leaseId": "new", "outputPrefix": "dash/720p/new/"})
+	for _, tc := range []struct {
+		name     string
+		response any
+		want     int
+	}{
+		{"legacy", first, 1},
+		{"joint", map[string]any{"jobs": []any{first, second}}, 2},
+		{"duplicate", map[string]any{"jobs": []any{first, first}}, 0},
+		{"different source", map[string]any{"jobs": []any{claimed(map[string]any{"sourceSize": 100}), second}}, 0},
+		{"over limit", map[string]any{"jobs": []any{first, second, first}}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]int
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["maxTiers"] != 2 {
+					t.Errorf("claim body: %v %v", body, err)
+				}
+				json.NewEncoder(w).Encode(tc.response)
+			}))
+			defer server.Close()
+			jobs, err := NewClient(server.URL, "token", time.Second, nil).ClaimBatch("", 2)
+			if len(jobs) != tc.want || (err != nil) != (tc.want == 0) {
+				t.Fatalf("jobs=%v err=%v", jobs, err)
+			}
+		})
+	}
+}
+
 func TestParseJobRequiresSeparateSourceAndDashPrefixes(t *testing.T) {
 	job, err := parse(t, claimed(nil))
 	if err != nil || job.SourceKey != "source/上传/画面 01.mp4" || job.SourceETag != "0123456789abcdef" {

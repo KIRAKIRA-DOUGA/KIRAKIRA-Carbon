@@ -66,7 +66,7 @@ KIRAKIRA-Carbon（下文简称 “Carbon”）是配合 KIRAKIRA-Rosales（下�
 | `CARBON_DOWNLOAD_GRACE_SECONDS` | `60` | 开始判断下载速度前的宽限时间（秒） |
 | `CARBON_WORK_DIR` | `/data/work` | 临时工作目录，启动时加锁隔离 |
 | `CARBON_MAX_SOURCE_BYTES` | `8589934592`（8 GiB） | 原片大小上限 |
-| `CARBON_MAX_OUTPUT_BYTES` | `8589934592`（8 GiB） | 单档产物总大小上限 |
+| `CARBON_MAX_OUTPUT_BYTES` | `8589934592`（8 GiB） | 单次 FFmpeg 输出上限，联合压制超限后改为逐档处理 |
 | `CARBON_MIN_FREE_BYTES` | `2147483648`（2 GiB） | 工作盘保留最小可用空间 |
 | `CARBON_MAX_SOURCE_SECONDS` | `10800`（3 小时） | 原片时长上限 |
 | `CARBON_MAX_JOB_SECONDS` | `21600`（6 小时） | 单任务处理超时上限 |
@@ -157,7 +157,11 @@ go run ./cmd/carbon
 
 ### 1. `POST /video/asset/carbon/jobs/claim`
 
-请求体默认是 `{}`。本地有缓存原片时加上 `"sourceKey": "source/..."`。若配置了 `CARBON_TIER`，会附加请求头 `X-Carbon-Tier`。
+Carbon 默认发送 `{"maxTiers":3}`，按 `CARBON_TIER` 允许的档位数和 `CARBON_MAX_JOBS` 剩余任务数降低上限。仅领取一档时省略该字段。本地有缓存原片时加上 `"sourceKey": "source/..."`。若配置了 `CARBON_TIER`，会附加请求头 `X-Carbon-Tier`。
+
+Rosales 在当前候选批次有多个 540p 任务时先单独发放基础档。其他情况下可在一次事务内合并同源、同上传代次的可领取档位。多档响应为 `{"jobs":[...]}`，数组元素沿用下方单任务结构。旧版 Rosales 返回单任务时仍可正常处理。
+
+联合压制只探测一次原片，按分辨率跳过不适用的档位。FFmpeg 用 `split` 分流，独立缩放、限帧和编码，只有基础档携带音轨。各档从领取起独立续租，编码完成后按领取顺序分别申请上传凭证、上传和回报。联合编码失败时清除本次临时产物，在租约与时间预算允许时逐档重试。联合压制需要更多显存和并发编码会话，基础档需等同批 FFmpeg 结束后才能上传。
 
 * **`204`**：无可用任务。`CARBON_IDLE_POLL_SECONDS` 为 `0` 时正常退出，否则等待相应秒数后再领取。
 * **`200`**：返回任务与租约信息：

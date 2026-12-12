@@ -82,6 +82,69 @@ func assertNoSecrets(t *testing.T, w *worker, secrets []string) {
 	}
 }
 
+func TestSharedDecodeWithSeparateCredentials(t *testing.T) {
+	s := newSuite(t)
+	data := s.makeSample("joint.mp4", sampleOptions{size: "1920x1080", rate: 4, seconds: 2, audio: true})
+	const key = "source/shared-upload"
+	storage := testsupport.NewS3Fixture()
+	storage.SetSource(key, data)
+	grants := &issuer{storage: storage}
+	var jobs []map[string]any
+	for _, tier := range []string{"540p", "720p", "1080p"} {
+		jobs = append(jobs, makeJob(tier, tier, key, data, nil))
+	}
+	queue := newQueue(t, jobs, testsupport.QueueOptions{Issuer: grants.issue})
+	jobsURL, _ := serve(t, queue.Handler())
+	s3URL, _ := serve(t, storage.Handler())
+	w := s.worker(jobsURL, s3URL, "", rosalesCredentials)
+	w.expectExit(0, 90*time.Second)
+	s.waitForCleanup(w)
+	events := queue.Events()
+	results := committed(events)
+	if len(storage.Downloads()) != 1 || count(events, "credentials_issued") != 4 || len(results) != 3 || strings.Contains(w.Log(), "single_fallback") {
+		t.Fatalf("expected one download and three independent uploads: %s", w.Log())
+	}
+	for tier, result := range results {
+		profile, ok := media.Profile(tier)
+		if !ok {
+			t.Fatalf("unexpected tier %q", tier)
+		}
+		assertReady(t, result.Job, result.Result, storage, readyOptions{audio: tier == media.BaseTier, shortEdge: profile.ShortEdge})
+	}
+	assertNoSecrets(t, w, grants.secrets)
+
+	// Choose a disk cap between the largest single output and the batch total.
+	// This forces the real worker to discard the batch and retry on cached input.
+	largest, total := 0, 0
+	for _, result := range results {
+		size := 0
+		for _, name := range storage.Uploads() {
+			if strings.HasPrefix(name, str(result.Job["outputPrefix"])) {
+				file, _ := storage.Output(name)
+				size += len(file.Data)
+			}
+		}
+		largest = max(largest, size)
+		total += size
+	}
+	retry := newQueue(t, jobs, testsupport.QueueOptions{Issuer: grants.issue})
+	retryURL, _ := serve(t, retry.Handler())
+	limited := s.worker(retryURL, s3URL, "fallback", withOverrides(rosalesCredentials, map[string]string{
+		"CARBON_MAX_OUTPUT_BYTES": strconv.Itoa((largest + total) / 2),
+	}))
+	limited.expectExit(0, 90*time.Second)
+	s.waitForCleanup(limited)
+	retried := committed(retry.Events())
+	if !strings.Contains(limited.Log(), "single_fallback") || len(storage.Downloads()) != 2 || len(retried) != 3 {
+		t.Fatalf("expected single-tier fallback on cached source: %s", limited.Log())
+	}
+	for tier, result := range retried {
+		if result.Result["status"] != "ready" {
+			t.Errorf("%s fallback failed: %v", tier, result.Result)
+		}
+	}
+}
+
 func TestTemporaryCredentialsProduceReadyWithoutStaticKeys(t *testing.T) {
 	s := newSuite(t)
 	data := s.makeSample("audio.mp4", sampleOptions{size: "320x180", rate: 12, seconds: 7.25, audio: true})
